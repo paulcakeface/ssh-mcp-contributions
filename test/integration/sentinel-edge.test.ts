@@ -52,6 +52,18 @@ describe.skipIf(!allServersUp(await checkAllServers()))('InteractiveSession sent
     await conn.closeSession('ansi');
   }, 15000);
 
+  it('rejects overlapping commands on one shell without writing the second command', async () => {
+    const session = await conn.openSession({ name: 'single-flight', type: 'interactive' });
+    try {
+      const first = session.run('sleep 0.3; printf first');
+      await expect(session.run('printf second')).rejects.toThrow(/busy/);
+      expect((await first).stdout).toBe('first');
+      expect((await session.run('printf next')).stdout).toBe('next');
+    } finally {
+      await conn.closeSession('single-flight');
+    }
+  }, 15000);
+
   it('empty output returns exit code 0', async () => {
     const session = await conn.openSession({ name: 'empty', type: 'interactive' });
     const result = await session.run('true');

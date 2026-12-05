@@ -145,6 +145,7 @@ export abstract class Session {
 export class InteractiveSession extends Session {
   private stream: ClientChannel;
   private cwd = '~';
+  private running = false;
   private static MAX_OUTPUT = 1_048_576;
 
   constructor(id: string, name: string, profile: string, stream: ClientChannel, ttlMs: number) {
@@ -159,6 +160,11 @@ export class InteractiveSession extends Session {
     if (this._status !== 'active') {
       throw new Error(`Session ${this.name} is not active (status: ${this._status})`);
     }
+
+    if (this.running) throw new Error(`Session ${this.name} is busy with another command`);
+    if (abortSignal?.aborted) throw new Error('Command aborted before execution');
+    this.running = true;
+    this.touch();
 
     const span = tracer.startSpan('ssh.session.run');
     span.setAttribute('session.id', this.id);
@@ -175,21 +181,48 @@ export class InteractiveSession extends Session {
     const endMarker = endParts.join('');
     const startTime = Date.now();
 
-    return new Promise((resolve, reject) => {
+    return new Promise<CommandResult>((resolve, reject) => {
       let buffer = '';
       // A command response may split any UTF-8 character across SSH packets.
       const decoder = new StringDecoder('utf8');
+      let trailerIndex = -1;
       let resolved = false;
       // Assigned below; declared here so every settle path can detach it.
       let detachAbort = () => { /* no abort signal */ };
 
+      const detach = () => {
+        clearTimeout(timeoutId);
+        this.stream.removeListener('data', dataHandler);
+        this.stream.removeListener('close', onClose);
+        detachAbort();
+      };
+
+      // An interrupt is not evidence that the previous command stopped.
+      // Do not let a later command reuse a shell whose state is uncertain.
+      const interrupt = (delayMs: number) => {
+        this.markDisconnected();
+        const timer = setTimeout(() => {
+          this.stream.removeListener('close', stopTimer);
+          try { this.stream.signal('TERM'); } catch { /* */ }
+        }, delayMs);
+        const stopTimer = () => clearTimeout(timer);
+        this.stream.once('close', stopTimer);
+        try { this.stream.write('\x03'); } catch { /* */ }
+      };
+
+      const onClose = () => {
+        if (resolved) return;
+        resolved = true;
+        detach();
+        span.end();
+        reject(new Error(`SSH channel closed before command completion in session ${this.name}; outcome unknown`));
+      };
+
       const timeoutId = setTimeout(() => {
         if (!resolved) {
           resolved = true;
-          this.stream.removeListener('data', dataHandler);
-          detachAbort();
-          try { this.stream.write('\x03'); } catch { /* */ }
-          setTimeout(() => { try { this.stream.signal('TERM'); } catch { /* */ } }, 500);
+          detach();
+          interrupt(500);
           span.end();
           reject(new Error(`Command timed out after ${timeoutMs}ms in session ${this.name}`));
         }
@@ -198,32 +231,36 @@ export class InteractiveSession extends Session {
       // The trailer carries the exit code and the shell's real CWD, so neither
       // has to be inferred (cwd used to be guessed from the command text, which
       // was wrong for relative paths, `cd -`, symlinks and `cd` with no arg).
-      const endRegex = new RegExp(`${endMarker}__(\\d+)__([^\\r\\n]*)`);
+      const endRegex = new RegExp(`${endMarker}__(\\d+)__([^\\r\\n]*)\\n`);
 
       const dataHandler = (data: Buffer) => {
         const prevLength = buffer.length;
         buffer += decoder.write(data);
-        if (buffer.length > InteractiveSession.MAX_OUTPUT * 2) {
-          buffer = buffer.slice(-InteractiveSession.MAX_OUTPUT * 2);
+        const dropped = Math.max(0, buffer.length - InteractiveSession.MAX_OUTPUT * 2);
+        if (dropped) {
+          buffer = buffer.slice(dropped);
+          trailerIndex = trailerIndex >= dropped ? trailerIndex - dropped : -1;
         }
 
         // The marker can only appear at the tail, so search the newly-arrived
         // bytes plus an overlap rather than rescanning the whole buffer on
         // every chunk — that was O(total x buffer) for a chatty command. The
         // cheap indexOf also gates the ANSI strip, which is the expensive part.
-        const searchFrom = Math.max(0, Math.min(prevLength, buffer.length) - endMarker.length - 32);
-        if (resolved || buffer.indexOf(endMarker, searchFrom) === -1) return;
+        const searchFrom = Math.max(0, prevLength - dropped - endMarker.length);
+        if (resolved) return;
+        if (trailerIndex === -1) trailerIndex = buffer.indexOf(endMarker, searchFrom);
+        // The exit code and CWD can arrive in later packets. Only the full
+        // newline-terminated trailer establishes completion.
+        if (trailerIndex === -1 || buffer.indexOf('\n', trailerIndex + endMarker.length) === -1) return;
 
         const cleaned = stripAnsi(buffer);
         const match = cleaned.match(endRegex);
         if (match && !resolved) {
           resolved = true;
-          clearTimeout(timeoutId);
-          this.stream.removeListener('data', dataHandler);
-          detachAbort();
+          detach();
 
           const exitCode = parseInt(match[1]);
-          const reportedCwd = match[2].trim();
+          const reportedCwd = match[2];
 
           // Output is exactly what lies between the two printed markers.
           // Anything before the begin marker — the echoed command, leftover
@@ -267,10 +304,8 @@ export class InteractiveSession extends Session {
         const onAbort = () => {
           if (!resolved) {
             resolved = true;
-            clearTimeout(timeoutId);
-            this.stream.removeListener('data', dataHandler);
-            try { this.stream.write('\x03'); } catch { /* */ }
-            setTimeout(() => { try { this.stream.signal('TERM'); } catch { /* */ } }, 1000);
+            detach();
+            interrupt(1000);
             span.end();
             reject(new Error('Command aborted'));
           }
@@ -282,6 +317,7 @@ export class InteractiveSession extends Session {
       }
 
       this.stream.on('data', dataHandler);
+      this.stream.once('close', onClose);
       // One line, so the PTY produces exactly one echo and it necessarily
       // precedes the begin marker's output. Written as three lines, the shell
       // echoed each just before running it, interleaving the echoes of the
@@ -290,11 +326,24 @@ export class InteractiveSession extends Session {
       //
       // The markers are printed from split literals, so the echo of this line
       // never contains an assembled marker; only the shell's own output does.
-      this.stream.write(
-        `printf '%s%s\\n' '${beginParts[0]}' '${beginParts[1]}'; ` +
-        `${command}; ` +
-        `printf '%s%s__%s__%s\\n' '${endParts[0]}' '${endParts[1]}' "$?" "$PWD"\n`,
-      );
+      try {
+        this.stream.write(
+          `printf '%s%s\\n' '${beginParts[0]}' '${beginParts[1]}'; ` +
+          `${command}; ` +
+          `printf '%s%s__%s__%s\\n' '${endParts[0]}' '${endParts[1]}' "$?" "$PWD"\n`,
+        );
+      } catch (error) {
+        if (!resolved) {
+          resolved = true;
+          detach();
+          this.markDisconnected();
+          span.end();
+          reject(error);
+        }
+      }
+    }).finally(() => {
+      this.running = false;
+      this.touch();
     });
   }
 
