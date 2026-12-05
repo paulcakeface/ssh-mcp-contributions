@@ -147,6 +147,7 @@ export class InteractiveSession extends Session {
   private stream: ClientChannel;
   private cwd = '~';
   private running = false;
+  private closePromise?: Promise<CloseOutcome>;
   private static MAX_OUTPUT = 1_048_576;
 
   constructor(id: string, name: string, profile: string, stream: ClientChannel, ttlMs: number) {
@@ -363,14 +364,25 @@ export class InteractiveSession extends Session {
     return generateSessionMarker();
   }
 
-  async close(): Promise<CloseOutcome> {
-    try {
-      this.stream.end();
-    } catch { /* ignore */ }
-    this._status = 'closed';
-    // Nothing remote is signalled here: an interactive session's stop is `^C` written into
-    // its live pty during a command, and closing the session just ends the shell.
-    return 'closed';
+  close(): Promise<CloseOutcome> {
+    return this.closePromise ??= this.closeShell();
+  }
+
+  private async closeShell(): Promise<CloseOutcome> {
+    if (this._status === 'closed') return 'closed';
+    // Ending the writable side sends EOF, not a channel-close acknowledgement.
+    // Stop accepting commands immediately, but keep the close operation pending
+    // until the old channel actually closes or its bounded teardown expires.
+    this.markDisconnected();
+    const graceful = waitForChannelClose(this.stream, 1000);
+    try { this.stream.end(); } catch { /* disconnected while sending EOF */ }
+    if (await graceful) return 'closed';
+
+    // A shell that ignores EOF must not block another caller indefinitely.
+    // Request channel close once; do not signal or replay any remote command.
+    const forced = waitForChannelClose(this.stream, 1000);
+    try { this.stream.close(); } catch { /* channel may already be gone */ }
+    return (await forced) ? 'closed' : 'stop-unconfirmed';
   }
 
   get currentCwd(): string {

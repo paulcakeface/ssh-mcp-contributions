@@ -160,7 +160,8 @@ export function registerSessionTools(
         toolCtx.profile = profileName;
         const conn = registry.get(profile) ?? await resolveConn(profile);
         const job = conn.getJob(cleanName, sessionId);
-        command = sessionReleaseCommand(job?.info.type ?? sessionKind(conn.getSession(cleanName)), cleanName);
+        const kind = job?.info.type ?? sessionKind(conn.getSession(cleanName));
+        command = sessionReleaseCommand(kind, cleanName);
         const outcome = await conn.closeSession(cleanName, sessionId);
         await auditResult(toolCtx, profileName, command, RELEASE, {
           stdout: '',
@@ -171,6 +172,9 @@ export function registerSessionTools(
         });
         if (outcome === 'acknowledged') {
           return textResult('Retained job "' + cleanName + '" receipt acknowledged; no remote signal sent. Prior state: ' + (job?.info.jobState ?? 'unknown') + '.');
+        }
+        if (outcome === 'stop-unconfirmed' && kind === 'interactive') {
+          return textResult('Session "' + cleanName + '" released locally; remote channel closure unconfirmed. The shell or its commands may still be running.');
         }
         const finalState = conn.getJob(cleanName)?.info.jobState;
         const note = outcome === 'closed' && finalState === 'unknown' ? ' Remote outcome unknown; inspect the job before retrying.' : '';

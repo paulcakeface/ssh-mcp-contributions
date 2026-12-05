@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { Readable } from 'node:stream';
+import { EventEmitter } from 'node:events';
 import type { SFTPWrapper } from 'ssh2';
 import { SftpClient } from '../../../src/ssh/sftp.js';
 
@@ -16,9 +17,10 @@ function clientWith(sftp: Partial<SFTPWrapper>, timeout: number) {
   const conn = {
     profile: { maxOutputBytes: 1_048_576, timeout },
     ensureConnected: async () => {},
+    acquireActivity: () => () => {},
     getClient: () => ({
       sftp: (cb: (err: Error | undefined, handle: SFTPWrapper) => void) =>
-        cb(undefined, { end: () => {}, ...sftp } as SFTPWrapper),
+        cb(undefined, Object.assign(new EventEmitter(), { end(this: EventEmitter) { this.emit('close'); } }, sftp) as SFTPWrapper),
     }),
   };
   return new SftpClient(conn as never);

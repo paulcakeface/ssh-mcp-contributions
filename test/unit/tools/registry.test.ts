@@ -533,6 +533,16 @@ describe('sessions', () => {
     expect(h.auditRecords.at(-1).exitCode).toBe(1);
   });
 
+  it('does not claim a signal was sent when interactive channel closure is unconfirmed', async () => {
+    h = await createHarness();
+    h.setCloseOutcome('stop-unconfirmed');
+    await call('open-session', { name: 'shell', type: 'interactive' });
+    const result = await call('close-session', { name: 'shell' });
+    expect(textOf(result)).toContain('remote channel closure unconfirmed');
+    expect(textOf(result)).not.toContain('command was signalled');
+    expect(h.auditRecords.at(-1).exitCode).toBe(1);
+  });
+
   it('says nothing extra when the stop is confirmed', async () => {
     h = await createHarness();
     await call('open-session', { name: 'logs', type: 'background', command: 'tail -f /var/log/syslog' });
