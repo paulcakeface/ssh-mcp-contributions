@@ -227,4 +227,51 @@ describe.skipIf(!available)('E2E — HTTP transport', () => {
     }
   }, 40000);
 
+
+  it('continues a frozen background output page after MCP transport deletion', async () => {
+    const name = 'native-http-output-pages';
+    const first = await connectTransportClient();
+    let second: Awaited<ReturnType<typeof connectTransportClient>> | undefined;
+    const body = (r: any) => (r.content ?? []).map((p: any) => p.text ?? '').join('\n');
+    try {
+      const opened = await first.client.callTool({
+        name: 'open-session', arguments: { name, type: 'background', command: "printf 'abcdefghijk\\n'; sleep 15", ttlMs: 30000 },
+      });
+      expect(opened.isError, body(opened)).toBeFalsy();
+      let page: any;
+      await expect.poll(async () => {
+        const res = await first.client.callTool({
+          name: 'read-session-output', arguments: { name, pageSize: 4 },
+        });
+        expect(res.isError, body(res)).toBeFalsy();
+        page = JSON.parse(body(res));
+        return page.output;
+      }, { timeout: 5000, interval: 100 }).toBe('abcd');
+      const firstPage = page;
+      await first.transport.terminateSession();
+      await first.client.close();
+      second = await connectTransportClient();
+      const pieces = [firstPage.output];
+      for (let i = 0; page.nextCursor && i < 5; i++) {
+        const res = await second.client.callTool({
+          name: 'read-session-output', arguments: { name, cursor: page.nextCursor, pageSize: 4 },
+        });
+        expect(res.isError, body(res)).toBeFalsy();
+        page = JSON.parse(body(res));
+        expect(page.snapshotId).toBe(firstPage.snapshotId);
+        pieces.push(page.output);
+      }
+      expect(page.nextCursor).toBeNull();
+      expect(pieces.join('')).toBe('abcdefghijk');
+    } finally {
+      if (second) {
+        await second.client.callTool({ name: 'close-session', arguments: { name } }).catch(() => {});
+        await second.client.close();
+      } else {
+        await first.client.callTool({ name: 'close-session', arguments: { name } }).catch(() => {});
+      }
+      await first.client.close().catch(() => {});
+    }
+  }, 40000);
+
 });

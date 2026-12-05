@@ -78,6 +78,22 @@ describe.skipIf(!allServersUp(await checkAllServers()))('BackgroundSession', () 
     await conn.closeSession('longline-test').catch(() => {});
   }, 20000);
 
+  it('bounds oversized lines and retains later stdout plus stderr over real SSH', async () => {
+    const session = await conn.openSession({
+      name: 'bounded-output',
+      type: 'background',
+      command: "head -c 100001 /dev/zero | tr '\\0' x; printf '\\nlast\\n'; printf 'warning\\n' >&2; sleep 2",
+    }) as BackgroundSession;
+    try {
+      await expect.poll(() => session.outputSnapshot(), { timeout: 5000, interval: 100 }).toMatchObject({
+        output: 'last', omittedChars: 100002, omittedLines: 1, partialDiscarded: false,
+      });
+      await expect.poll(() => session.outputSnapshot('stderr').output, { timeout: 5000, interval: 100 }).toBe('warning');
+    } finally {
+      await conn.closeSession('bounded-output').catch(() => {});
+    }
+  }, 15000);
+
   it('ring buffer handles overflow — last N lines returned', async () => {
     const session = await conn.openSession({ name: 'ring-test', type: 'background', command: 'for i in $(seq 1 5000); do echo "line-$i"; done' }) as BackgroundSession;
     await new Promise((r) => setTimeout(r, 3000));

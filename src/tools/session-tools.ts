@@ -1,12 +1,16 @@
 import { z } from 'zod';
 import { sanitizeSessionName } from '../guard/sanitizer.js';
-import { redactText } from '../guard/redactor.js';
+import { SessionOutputPager } from './session-output.js';
 import { BackgroundSession, type CloseOutcome } from '../ssh/session.js';
 import { COULD_NOT_SIGNAL } from '../ssh/channel-signal.js';
 import { TOOL_DESCRIPTIONS as D } from './descriptions.js';
 import { syntheticSuccess, textResult } from './results.js';
 import type { ToolDeps, Pipeline } from './pipeline.js';
 import { RELEASE, sessionKind, sessionReleaseCommand } from '../audit/session-release.js';
+
+/** Background snapshots belong to the SSH session, not one MCP transport.
+ * Weak keys release snapshots when the owning SSH session is discarded. */
+const outputPager = new SessionOutputPager();
 
 /** Connection and session discovery/lifecycle tools. */
 
@@ -176,19 +180,24 @@ export function registerSessionTools(
       description: D["read-session-output"],
       inputSchema: {
         name: z.string().describe('Background session name'),
-        lines: z.number().optional().default(50).describe('Number of recent lines to read'),
+        lines: z.number().int().min(1).max(10000).default(50).describe('Number of recent lines to read when not paging'),
+        stream: z.enum(['stdout', 'stderr']).default('stdout').describe('Background output stream'),
+        pageSize: z.number().int().min(2).max(8000).optional().describe('Start a frozen redacted output snapshot, or set the size of a continuation page (UTF-16 units)'),
+        cursor: z.string().max(128).optional().describe('nextCursor from the previous page; omit to start a new snapshot'),
         profile: z.string().optional().describe('Profile name'),
       },
       annotations: { readOnlyHint: true },
     },
-    async ({ name, lines, profile }) => {
+    async ({ name, lines, stream, pageSize, cursor, profile }) => {
       const conn = await resolveConn(profile);
       const session = conn.getSession(name);
       if (!session || session.type !== 'background') {
         return textResult(`Background session "${name}" not found.`);
       }
       if (session instanceof BackgroundSession) {
-        return textResult(redactText(session.readOutput(lines), { entropyScan: true }));
+        return textResult(pageSize !== undefined || cursor !== undefined
+          ? outputPager.page(session, stream, pageSize ?? 6000, cursor)
+          : outputPager.recent(session, stream, lines));
       }
       return textResult(`Session "${name}" is not a background session.`);
     },
