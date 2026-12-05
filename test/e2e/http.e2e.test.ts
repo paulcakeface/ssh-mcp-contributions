@@ -90,12 +90,15 @@ role = "admin"
 group = "dev"
 `, 'utf8');
   await chmod(configPath, 0o600);
+  await startHttpServer();
+}, 30000);
 
+async function startHttpServer(): Promise<void> {
   const { SSH_MCP_DISABLE_MAIN: _omit, ...env } = process.env;
   child = spawn('node', [
-    SERVER_ENTRY, `--config=${configPath}`, '--insecureHostKey',
+    SERVER_ENTRY, `--config=${join(dir, 'config.toml')}`, '--insecureHostKey',
     '--transport=http', `--httpPort=${PORT}`, `--bearerToken=${BEARER}`,
-  ], { env: { ...env, SSH_MCP_ADMIN_PASSWORD: 'secret' } as Record<string, string>, stdio: 'pipe' });
+  ], { env: { ...env, XDG_DATA_HOME: join(dir, 'data'), SSH_MCP_ADMIN_PASSWORD: 'secret' } as Record<string, string>, stdio: 'pipe' });
 
   // Wait for the listener rather than sleeping a fixed amount.
   await new Promise<void>((resolve, reject) => {
@@ -105,11 +108,24 @@ group = "dev"
     });
     child.on('exit', (code) => { clearTimeout(timer); reject(new Error(`server exited: ${code}`)); });
   });
-}, 30000);
+}
+
+async function stopHttpServer(): Promise<void> {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new Error('HTTP fixture did not terminate within 8 seconds'));
+    }, 8000);
+    child.once('exit', () => { clearTimeout(timer); resolve(); });
+    child.kill('SIGTERM');
+  });
+}
 
 afterAll(async () => {
-  child?.kill('SIGTERM');
-  if (dir) await rm(dir, { recursive: true, force: true });
+  try { await stopHttpServer(); } finally {
+    if (dir) await rm(dir, { recursive: true, force: true });
+  }
 });
 
 describe.skipIf(!available)('E2E — HTTP transport', () => {
@@ -169,6 +185,53 @@ describe.skipIf(!available)('E2E — HTTP transport', () => {
     await second.close();
     await third.close();
   }, 40000);
+
+  it('settles after repeated concurrent exec and SFTP calls across independent MCP transports', async () => {
+    const auth = { authorization: `Bearer ${BEARER}` };
+    const readStats = async () => {
+      const response = await httpGet('/status', auth);
+      expect(response.status).toBe(200);
+      return JSON.parse(response.body).mcpSessions;
+    };
+    const baseline = await readStats();
+    const text = (result: any) => (result.content ?? []).map((part: any) => part.text ?? '').join('\n');
+
+    for (let round = 0; round < 4; round++) {
+      const clients = await Promise.allSettled(Array.from({ length: 6 }, async () => {
+        const { client, transport } = await connectTransportClient();
+        try {
+          const command = await client.callTool({ name: 'read-command', arguments: { command: 'cat /etc/hostname' } });
+          expect(command.isError, text(command)).toBeFalsy();
+          const file = await client.callTool({ name: 'sftp-download', arguments: { remotePath: '/etc/hostname' } });
+          expect(file.isError, text(file)).toBeFalsy();
+          expect(text(file).trim()).toContain(text(command).trim());
+          const listing = await client.callTool({ name: 'sftp-list', arguments: { remotePath: '/tmp', maxEntries: 5 } });
+          expect(listing.isError, text(listing)).toBeFalsy();
+        } finally {
+          try { await transport.terminateSession(); } finally { await client.close(); }
+        }
+      }));
+      const errors = clients.filter(x => x.status === 'rejected');
+      expect(errors, `mixed-operation failures in round ${round}`).toEqual([]);
+      await expect.poll(async () => {
+        const stats = await readStats();
+        return {
+          settled: stats.total <= baseline.total,
+          pending: stats.pending,
+          requests: stats.finiteInFlightRequests,
+        };
+      }, { timeout: 5000, interval: 100 }).toEqual({ settled: true, pending: 0, requests: 0 });
+    }
+
+    const last = await connectTransportClient();
+    try {
+      const result = await last.client.callTool({ name: 'read-command', arguments: { command: 'whoami' } });
+      expect(result.isError, text(result)).toBeFalsy();
+      expect(text(result)).toContain('admin');
+    } finally {
+      try { await last.transport.terminateSession(); } finally { await last.client.close(); }
+    }
+  }, 90000);
 
   // Remote SSH jobs belong to the process-wide registry, not to the MCP
   // transport session. Chat clients can initialize a fresh transport per call.
@@ -315,6 +378,46 @@ describe.skipIf(!available)('E2E — HTTP transport', () => {
     } finally {
       if (second) await second.client.close();
       await first.client.close().catch(() => {});
+    }
+  }, 40000);
+
+  it('recovers after a server process restart without inventing a lost job receipt', async () => {
+    const name = 'native-http-process-restart';
+    const first = await connectTransportClient();
+    const body = (r: any) => (r.content ?? []).map((p: any) => p.text ?? '').join('\n');
+    let id: string | undefined;
+    try {
+      const opened = await first.client.callTool({
+        name: 'open-session', arguments: { name, type: 'background', command: "printf 'before-restart\\n'; exit 7", ttlMs: 30000 },
+      });
+      expect(opened.isError, body(opened)).toBeFalsy();
+      id = /id=([a-f0-9-]+)/.exec(body(opened))?.[1];
+      expect(id).toBeTruthy();
+      await expect.poll(async () => {
+        const r = await first.client.callTool({ name: 'list-sessions', arguments: { includeCompleted: true } });
+        return body(r);
+      }, { timeout: 5000, interval: 100 }).toMatch(/native-http-process-restart.*jobState=failed exitCode=7/);
+      await first.transport.terminateSession();
+    } finally { await first.client.close(); }
+
+    const previousPid = child.pid;
+    await stopHttpServer();
+    expect(child.exitCode).toBe(0);
+    await startHttpServer();
+    expect(child.pid).not.toBe(previousPid);
+    const second = await connectTransportClient();
+    try {
+      const lost = await second.client.callTool({
+        name: 'read-session-output', arguments: { name, sessionId: id, pageSize: 100 },
+      });
+      expect(body(lost)).toContain('absence does not prove the command never started');
+      const listed = await second.client.callTool({ name: 'list-sessions', arguments: { includeCompleted: true } });
+      expect(body(listed)).not.toContain(name);
+      const fresh = await second.client.callTool({ name: 'read-command', arguments: { command: 'whoami' } });
+      expect(fresh.isError, body(fresh)).toBeFalsy();
+      expect(body(fresh)).toContain('admin');
+    } finally {
+      try { await second.transport.terminateSession(); } finally { await second.client.close(); }
     }
   }, 40000);
 

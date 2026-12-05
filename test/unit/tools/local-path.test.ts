@@ -169,7 +169,13 @@ describe.skipIf(IS_WINDOWS)('localFileForRead', () => {
     // directions. ZWNJ is orthographic in Persian; the file really exists.
     const name = 'mi\u200Cravad.txt';
     await writeFile(join(rootCanonical, name), 'x');
-    await expect(localFileForRead(ctx, name)).resolves.toBeDefined();
+    const file = await localFileForRead(ctx, name);
+    try {
+      expect(file.size).toBe(1);
+      expect(file.displayPath).toBe(name);
+    } finally {
+      await file.handle.close();
+    }
   });
 });
 

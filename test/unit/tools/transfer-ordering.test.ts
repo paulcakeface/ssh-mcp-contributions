@@ -1,8 +1,10 @@
-import { describe, it, expect, afterEach, beforeEach } from 'vitest';
+import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { chmod, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { platform } from 'node:os';
+import type { Readable } from 'node:stream';
+import { SftpClient } from '../../../src/ssh/sftp.js';
 import { createHarness, textOf, type Harness } from './harness.js';
 import { checkMode } from '../../../src/tools/transfer-tools.js';
 
@@ -124,6 +126,41 @@ describe.skipIf(IS_WINDOWS)('the streaming SFTP tools refuse before they resolve
     // the caller's own spelling, validated without I/O, which is exactly why
     // policy could see them.
     expect(record.command).toBe('sftp:upload-file /tmp/audited.bin <- x.bin');
+  });
+});
+
+describe.skipIf(IS_WINDOWS)('streamed upload source ownership', () => {
+  it('releases an opened local stream even if SFTP refuses before reading it', async () => {
+    await writeFile(join(root, 'source.bin'), 'payload');
+    h = await createHarness({}, { localPath: { transferRoot: root } });
+    let opened: Readable | undefined;
+    const rejectEarly = vi.spyOn(SftpClient.prototype, 'uploadFile')
+      .mockImplementation(async (source) => {
+        opened = source;
+        throw new Error('fixture refuses before stream consumption');
+      });
+    const call = h.client.callTool({
+      name: 'sftp-upload-file',
+      arguments: { localPath: 'source.bin', remotePath: '/tmp/source.bin' },
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await Promise.race([
+        call,
+        new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 500); }),
+      ]);
+      expect(opened).toBeDefined();
+      expect(result, 'handler must not wait forever for its unconsumed stream').not.toBeNull();
+      expect(result?.isError).toBeTruthy();
+      expect(textOf(result)).toContain('fixture refuses before stream consumption');
+      expect(opened?.destroyed).toBe(true);
+    } finally {
+      if (timer) clearTimeout(timer);
+      // Also release the RED-path fixture so a failing test cannot strand it.
+      opened?.destroy();
+      await call.catch(() => {});
+      rejectEarly.mockRestore();
+    }
   });
 });
 
