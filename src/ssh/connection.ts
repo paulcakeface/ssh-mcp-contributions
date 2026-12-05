@@ -1,4 +1,5 @@
 import { Client, type ClientChannel, type ConnectConfig, type ExecOptions } from 'ssh2';
+import { StringDecoder } from 'node:string_decoder';
 import type { ConnectionInfo, Profile, ResolvedCredentials, ExecOpts, CommandResult, SessionOpts } from '../types.js';
 import { FROZEN_ALGORITHMS, FORWARDED_ALGORITHMS } from './algorithms.js';
 import { verifyHostKey, fingerprintPublicKey, type HostKeyMode } from './host-key.js';
@@ -473,6 +474,10 @@ export class SSHConnection {
 
         let stdout = '';
         let stderr = '';
+        // SSH channel chunks are arbitrary byte boundaries, not UTF-8 boundaries.
+        // Each stream has its own decoder; flush only when the command ends.
+        const stdoutDecoder = new StringDecoder('utf8');
+        const stderrDecoder = new StringDecoder('utf8');
         // Count decoded text independently of the bounded buffers. The cap is
         // measured in UTF-16 code units, not the wire-byte progress counter.
         let stdoutChars = 0;
@@ -524,7 +529,7 @@ export class SSHConnection {
 
         stream.on('data', (data: Buffer) => {
           received += data.length;
-          const chunk = data.toString();
+          const chunk = stdoutDecoder.write(data);
           stdoutChars += chunk.length;
           stdout = appendCapped(stdout, chunk, maxOutput, truncation);
           if (opts.onProgress && Date.now() - lastProgressSent >= PROGRESS_INTERVAL) {
@@ -539,7 +544,7 @@ export class SSHConnection {
           }
         });
         stream.stderr.on('data', (data: Buffer) => {
-          const chunk = data.toString();
+          const chunk = stderrDecoder.write(data);
           stderrChars += chunk.length;
           stderr = appendCapped(stderr, chunk, maxOutput, truncation);
         });
@@ -550,6 +555,12 @@ export class SSHConnection {
             resolved = true;
             clearTimeout(timeoutId);
             this.lastActivity = new Date();
+            const stdoutEnd = stdoutDecoder.end();
+            const stderrEnd = stderrDecoder.end();
+            stdoutChars += stdoutEnd.length;
+            stderrChars += stderrEnd.length;
+            stdout = appendCapped(stdout, stdoutEnd, maxOutput, truncation);
+            stderr = appendCapped(stderr, stderrEnd, maxOutput, truncation);
             const finalStdout = finalizeCapped(stdout, maxOutput, truncation);
             const finalStderr = finalizeCapped(stderr, maxOutput, truncation);
             const stdoutOmittedChars = stdoutChars - finalStdout.length;

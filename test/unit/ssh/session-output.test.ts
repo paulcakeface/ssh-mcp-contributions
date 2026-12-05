@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { trimNewlines, generateSessionMarker } from '../../../src/ssh/session.js';
+import { EventEmitter } from 'node:events';
+import type { ClientChannel } from 'ssh2';
+import { trimNewlines, generateSessionMarker, BackgroundSession, InteractiveSession } from '../../../src/ssh/session.js';
 
 describe('trimNewlines', () => {
   it('strips leading and trailing newlines but nothing in between', () => {
@@ -66,5 +68,46 @@ describe('generateSessionMarker', () => {
 
     expect(random).not.toHaveBeenCalled();
     expect(first).not.toBe(second);
+  });
+});
+
+
+describe('session output preserves UTF-8 across SSH chunks', () => {
+  function emitBytes(channel: EventEmitter, value: string) {
+    for (const byte of Buffer.from(value)) channel.emit('data', Buffer.from([byte]));
+  }
+
+  it('preserves complete and partial lines in background sessions', () => {
+    const channel = new EventEmitter();
+    const session = new BackgroundSession('id', 'job', 'prof', channel as unknown as ClientChannel, 0);
+    emitBytes(channel, 'café £\n\u{1f680}');
+    expect(session.readOutput()).toBe('café £\n\u{1f680}');
+    channel.emit('close', 0);
+    expect(session.readOutput()).toBe('café £\n\u{1f680}');
+  });
+
+  it('flushes a genuinely incomplete background character only on close', () => {
+    const channel = new EventEmitter();
+    const session = new BackgroundSession('id', 'job', 'prof', channel as unknown as ClientChannel, 0);
+    channel.emit('data', Buffer.from([0xe2]));
+    channel.emit('data', Buffer.from([0x82]));
+    expect(session.readOutput()).toBe('');
+    channel.emit('close', 0);
+    expect(session.readOutput()).toBe('\ufffd');
+  });
+
+  it('preserves interactive output split inside a multibyte character', async () => {
+    const channel = Object.assign(new EventEmitter(), { write: vi.fn((_chunk: string) => true) });
+    const session = new InteractiveSession('id', 'shell', 'prof', channel as unknown as ClientChannel, 60000);
+    const pending = session.run('echo hello');
+    const request = String(channel.write.mock.calls[0][0]);
+    const begin = /printf '%s%s\\n' '([^']+)' '([^']+)'/.exec(request)!;
+    const end = /printf '%s%s__%s__%s\\n' '([^']+)' '([^']+)'/.exec(request)!;
+    channel.emit('data', Buffer.from(begin[1] + begin[2] + '\n'));
+    emitBytes(channel, 'café £ \u{1f680}\n');
+    channel.emit('data', Buffer.from(end[1] + end[2] + '__0__/tmp\n'));
+    const result = await pending;
+    expect(result.stdout).toBe('café £ \u{1f680}');
+    expect(result.exitCode).toBe(0);
   });
 });
