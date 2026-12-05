@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { createReadStream, createWriteStream } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { chmod, mkdtemp, open, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -108,6 +109,48 @@ async function remoteMode(path: string): Promise<string> {
 }
 
 describe.skipIf(await SSH_AVAILABLE === false)('streaming SFTP file transfer', () => {
+  it('round-trips a 16 MiB binary payload with independently verified digests', async () => {
+    const dir = await remoteDir('hash-roundtrip');
+    try {
+      const source = join(local, 'hash-source.bin');
+      const remotePath = `${dir}/payload.bin`;
+      const destination = 'hash-roundtrip.bin';
+      const length = 16 * 1024 * 1024;
+      // Include every byte value, including NUL and invalid UTF-8. No data is
+      // sent through an inline/text MCP argument.
+      const pattern = Buffer.from(Array.from({ length: 256 }, (_, i) => i));
+      const body = Buffer.alloc(length, pattern);
+      const expected = createHash('sha256').update(body).digest('hex');
+      await writeFile(source, body);
+      const bounds = { maxBytes: length, idleTimeoutMs: 10000 };
+      const upload = createReadStream(source);
+      try {
+        expect(await sftp.uploadFile(upload, remotePath, bounds)).toBe(length);
+      } finally {
+        upload.destroy();
+      }
+      const remoteHash = await conn.exec(`sha256sum ${remotePath}`);
+      expect(remoteHash.exitCode).toBe(0);
+      expect(remoteHash.stdout.trim().split(/\s+/)[0]).toBe(expected);
+
+      const staged = await createLocalDownload({ transferRoot: local }, destination, false);
+      try {
+        expect(await sftp.downloadFile(remotePath, staged.createStream(), bounds)).toBe(length);
+        await staged.publish();
+      } finally {
+        await staged.cleanup();
+      }
+      expect((await stat(join(local, destination))).size).toBe(length);
+      const returned = createHash('sha256');
+      for await (const chunk of createReadStream(join(local, destination))) returned.update(chunk);
+      expect(returned.digest('hex')).toBe(expected);
+      expect(await stagingFiles(dir)).toBe(0);
+    } finally {
+      const cleanup = await conn.exec(`rm -rf ${dir}`);
+      expect(cleanup.exitCode).toBe(0);
+    }
+  }, 90000);
+
   describe('uploadFile', () => {
     it('streams a local file to the remote side', async () => {
       const dir = await remoteDir('uf-basic');
