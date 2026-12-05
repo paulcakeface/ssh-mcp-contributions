@@ -12,6 +12,10 @@ interface Snapshot extends Omit<BackgroundOutputSnapshot, 'output'> {
   capturedAt: string;
   status: string;
   exitCode: number | null;
+  jobState?: string;
+  signal?: string;
+  stopOutcome?: string;
+  terminalAt?: Date;
   redactedCharsOmitted: number;
   text: string;
 }
@@ -59,6 +63,10 @@ export class SessionOutputPager {
         capturedAt: new Date().toISOString(),
         status: session.status,
         exitCode: session.getExitCode() ?? null,
+        jobState: session.toInfo().jobState,
+        signal: session.toInfo().signal,
+        stopOutcome: session.toInfo().stopOutcome,
+        terminalAt: session.toInfo().terminalAt,
         redactedCharsOmitted: redacted.length - retained.length,
         text: retained,
       };

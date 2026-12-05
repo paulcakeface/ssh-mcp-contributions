@@ -88,11 +88,11 @@ export function registerResources(
       if (!conn) {
         return jsonResource(uri.href, { error: `Profile "${profileName}" not connected` });
       }
-      const session = conn.getSession(sessionName);
-      if (!session) {
+      const job = conn.getJob(sessionName);
+      if (!job) {
         return jsonResource(uri.href, { error: `Session "${sessionName}" not found on ${profileName}` });
       }
-      return jsonResource(uri.href, session.toInfo());
+      return jsonResource(uri.href, job.info);
     },
   );
 }

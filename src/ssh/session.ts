@@ -64,7 +64,7 @@ export function trimNewlines(text: string): string {
  *   (sshd under a forced command or a subsystem, and Dropbear).
  * - `'unsignalled'` — nothing could be dispatched, so nothing was asked of the host.
  */
-export type CloseOutcome = 'closed' | 'stop-unconfirmed' | 'unsignalled';
+export type CloseOutcome = 'closed' | 'stop-unconfirmed' | 'unsignalled' | 'acknowledged';
 
 export abstract class Session {
   readonly id: string;
@@ -377,6 +377,11 @@ export class BackgroundSession extends Session {
   private readonly stdoutOutput = new BackgroundOutput();
   private readonly stderrOutput = new BackgroundOutput();
   private exitCode: number | null = null;
+  private exitSignal?: string;
+  private terminalAt?: Date;
+  private cancelRequested = false;
+  private stopOutcome?: CloseOutcome;
+  private closePromise?: Promise<CloseOutcome>;
 
   constructor(id: string, name: string, profile: string, stream: ClientChannel, ttlMs: number, maxLifetimeMs?: number) {
     super(id, name, profile, 'background', ttlMs, maxLifetimeMs);
@@ -391,12 +396,14 @@ export class BackgroundSession extends Session {
       this.stderrOutput.append(stderrDecoder.write(data));
       this.touch();
     });
-    stream.on('close', (code: number) => {
+    stream.once('close', (code: number | null, signal?: string) => {
       this.stdoutOutput.append(stdoutDecoder.end());
       this.stderrOutput.append(stderrDecoder.end());
       this.stdoutOutput.finish();
       this.stderrOutput.finish();
-      this.exitCode = code;
+      this.exitCode = typeof code === 'number' ? code : null;
+      this.exitSignal = signal;
+      this.terminalAt = new Date();
       this._status = this.isExpired() ? 'expired' : 'closed';
     });
   }
@@ -420,11 +427,28 @@ export class BackgroundSession extends Session {
     return this.exitCode;
   }
 
+  override toInfo(): SessionInfo {
+    // Closing a channel does not prove its command succeeded or was killed.
+    const jobState = this.status === 'active' ? 'running'
+      : this.exitCode !== null ? (this.exitCode === 0 ? 'succeeded' : 'failed')
+      : this.exitSignal ? (this.cancelRequested ? 'cancelled' : 'failed') : 'unknown';
+    return {
+      ...super.toInfo(), jobState, exitCode: this.exitCode, signal: this.exitSignal,
+      terminalAt: this.terminalAt, stopOutcome: this.stopOutcome,
+    };
+  }
+
   async run(_command: string): Promise<CommandResult> {
     throw new Error('Background sessions do not support run(). The command was started when the session was opened.');
   }
 
-  async close(): Promise<CloseOutcome> {
+  close(): Promise<CloseOutcome> {
+    // Several clients may ask to cancel the same job. Share its one stop ladder.
+    return this.closePromise ??= this.stop();
+  }
+
+  private async stop(): Promise<CloseOutcome> {
+    this.cancelRequested = true;
     // Signalled, not just closed. A background session runs on an exec channel, and
     // closing such a channel was measured not to stop the command (#146) — so
     // `close-session` reported `status: 'closed'` while `tail -f` kept running on the
@@ -433,7 +457,10 @@ export class BackgroundSession extends Session {
     // Our side is closed either way — the session is being torn down and the caller is not
     // getting it back. What varies is whether the *host* stopped, which the outcome carries.
     this._status = 'closed';
-    if (!dispatched) return 'unsignalled';
+    if (!dispatched) {
+      this.terminalAt ??= new Date();
+      return this.stopOutcome = 'unsignalled';
+    }
 
     // Awaited, because the ladder's later rungs are timers and whatever happens next may
     // tear the transport down: `SSHConnection.close()` ends the client immediately after
@@ -449,6 +476,8 @@ export class BackgroundSession extends Session {
     //
     // The old `stream.close()` released the channel synchronously; this releases it when
     // the ladder finishes, which is why the wait is here rather than left to the caller.
-    return (await waitForChannelClose(this.stream)) ? 'closed' : 'stop-unconfirmed';
+    const outcome = (await waitForChannelClose(this.stream)) ? 'closed' : 'stop-unconfirmed';
+    this.terminalAt ??= new Date();
+    return this.stopOutcome = outcome;
   }
 }

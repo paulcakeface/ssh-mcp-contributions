@@ -9,7 +9,7 @@ import type { Span } from '@opentelemetry/api';
 import { tracer } from '../observability/tracer.js';
 import { redactText } from '../guard/redactor.js';
 import { shellSingleQuote } from '../guard/sanitizer.js';
-import { openWithRetry } from './channel-retry.js';
+import { openWithRetry, ExecDispatchError, execMayRetry, execCallbackError } from './channel-retry.js';
 import { terminateChannel, COULD_NOT_SIGNAL } from './channel-signal.js';
 import { appendCapped, finalizeCapped } from './output-buffer.js';
 import { OperatorError } from '../errors.js';
@@ -160,16 +160,7 @@ export class SSHConnection {
           );
         });
       },
-      openExec: async (command) => {
-        await this.ensureConnected();
-        return new Promise<ClientChannel>((resolve, reject) => {
-          this.getClient().exec(
-            this.applyWorkdir(command),
-            this.channelEnv(),
-            (err, stream) => (err ? reject(err) : resolve(stream)),
-          );
-        });
-      },
+      openExec: (command, canDispatch) => this.openExecOnce(this.applyWorkdir(command), this.channelEnv(), canDispatch),
       onChannelOpened: () => { this.activeChannels++; },
       onChannelClosed: () => { this.activeChannels--; },
     });
@@ -399,8 +390,29 @@ export class SSHConnection {
     return `cd ${shellSingleQuote(this.profile.workdir)} && ${command}`;
   }
 
+  private async openExecOnce(command: string, options: ExecOptions, canDispatch: () => boolean = () => true): Promise<ClientChannel> {
+    let client: Client;
+    try {
+      if (!canDispatch()) throw new Error('Exec request already settled');
+      await this.ensureConnected();
+      client = this.getClient();
+      if (!canDispatch()) throw new Error('Exec request already settled');
+    } catch (err) {
+      throw new ExecDispatchError(err instanceof Error ? err.message : String(err), false);
+    }
+    return new Promise<ClientChannel>((resolve, reject) => {
+      try {
+        client.exec(command, options, (err, stream) => err ? reject(execCallbackError(err)) : resolve(stream));
+      } catch (err) {
+        reject(new ExecDispatchError((err instanceof Error ? err.message : String(err)) + '; remote outcome unknown, do not automatically retry', true));
+      }
+    });
+  }
+
   async exec(rawCommand: string, opts: ExecOpts = {}): Promise<CommandResult> {
+    if (opts.abortSignal?.aborted) throw new Error('Command aborted before execution');
     await this.ensureConnected();
+    if (opts.abortSignal?.aborted) throw new Error('Command aborted before execution');
     const command = this.applyWorkdir(rawCommand);
     const timeoutMs = opts.timeoutMs ?? this.profile.timeout;
     const startTime = Date.now();
@@ -413,10 +425,12 @@ export class SSHConnection {
     return new Promise((resolve, reject) => {
       let activeStream: ClientChannel | null = null;
       let resolved = false;
+      let detachAbort = () => {};
 
       const timeoutId = setTimeout(() => {
         if (!resolved) {
           resolved = true;
+          detachAbort();
           const note = stopAndDescribe(span, 'ssh.timedOut', activeStream);
           span.end();
           reject(new Error(`Command timed out after ${timeoutMs}ms${note}`));
@@ -431,21 +445,15 @@ export class SSHConnection {
       // Retried: some servers (Dropbear especially) intermittently refuse a
       // channel right after a previous one was released. Only the open is
       // retried — once a stream exists, nothing here re-runs the command.
-      const openExecChannel = async () => {
-        // Re-established per attempt: the refusal can be a dropped connection
-        // rather than a refused channel.
-        await this.ensureConnected();
-        const activeClient = this.getClient();
-        return new Promise<ClientChannel>((res, rej) => {
-          activeClient.exec(command, execOpts, (err, stream) => (err ? rej(err) : res(stream)));
-        });
-      };
+      const canDispatch = () => !resolved && !opts.abortSignal?.aborted;
+      const openExecChannel = () => this.openExecOnce(command, execOpts, canDispatch);
 
       const onExecChannel = (err: Error | undefined, stream: ClientChannel) => {
         if (err) {
           if (!resolved) {
             resolved = true;
             clearTimeout(timeoutId);
+            detachAbort();
             span.end();
             reject(new Error(`SSH exec error: ${err.message}`));
           }
@@ -497,36 +505,6 @@ export class SSHConnection {
         }
         try { stream.end(); } catch { /* */ }
 
-        if (opts.abortSignal) {
-          if (opts.abortSignal.aborted) {
-            resolved = true;
-            clearTimeout(timeoutId);
-            // Decremented here rather than on 'close', because the close listener
-            // below is never attached on this path. The channel now outlives the
-            // count by as long as the kill ladder takes.
-            this.activeChannels--;
-            // client.exec() has already dispatched the command, so rejecting
-            // without signalling left it running to completion on the host and
-            // held a channel until it finished. Closing the channel does not stop
-            // it either — only a delivered signal does (#146).
-            const note = stopAndDescribe(span, 'ssh.aborted', stream);
-            span.end();
-            reject(new Error(`Command aborted before execution${note}`));
-            return;
-          }
-          const onAbort = () => {
-            if (!resolved) {
-              resolved = true;
-              clearTimeout(timeoutId);
-              const note = stopAndDescribe(span, 'ssh.aborted', stream);
-              span.end();
-              reject(new Error(`Command aborted${note}`));
-            }
-          };
-          opts.abortSignal.addEventListener('abort', onAbort, { once: true });
-          stream.on('close', () => { opts.abortSignal!.removeEventListener('abort', onAbort); });
-        }
-
         stream.on('data', (data: Buffer) => {
           received += data.length;
           const chunk = stdoutDecoder.write(data);
@@ -549,8 +527,9 @@ export class SSHConnection {
           stderr = appendCapped(stderr, chunk, maxOutput, truncation);
         });
 
-        stream.on('close', (code: number, signal: string) => {
+        stream.once('close', (code: number, signal: string) => {
           this.activeChannels--;
+          detachAbort();
           if (!resolved) {
             resolved = true;
             clearTimeout(timeoutId);
@@ -583,7 +562,24 @@ export class SSHConnection {
         });
       };
 
-      openWithRetry(openExecChannel).then(
+      if (opts.abortSignal) {
+        const onAbort = () => {
+          if (resolved) return;
+          resolved = true;
+          clearTimeout(timeoutId);
+          detachAbort();
+          const note = stopAndDescribe(span, 'ssh.aborted', activeStream);
+          span.end();
+          reject(new Error('Command aborted; remote outcome unknown until reconciled' + note));
+        };
+        opts.abortSignal.addEventListener('abort', onAbort, { once: true });
+        detachAbort = () => opts.abortSignal!.removeEventListener('abort', onAbort);
+        if (opts.abortSignal.aborted) {
+          onAbort();
+          return;
+        }
+      }
+      openWithRetry(openExecChannel, { shouldRetry: err => canDispatch() && execMayRetry(err) }).then(
         (stream) => onExecChannel(undefined, stream),
         (err: Error) => onExecChannel(err, undefined as unknown as ClientChannel),
       );
@@ -605,8 +601,16 @@ export class SSHConnection {
     return this.sessions.list();
   }
 
-  async closeSession(name: string): Promise<CloseOutcome> {
-    return this.sessions.close(name);
+  getJob(name: string, expectedId?: string) {
+    return this.sessions.getJob(name, expectedId);
+  }
+
+  listSessionInfo(includeCompleted = false) {
+    return this.sessions.listInfo(includeCompleted);
+  }
+
+  async closeSession(name: string, expectedId?: string): Promise<CloseOutcome> {
+    return this.sessions.close(name, expectedId);
   }
 
   async reapExpiredSessions(): Promise<void> {
@@ -632,6 +636,7 @@ export class SSHConnection {
       user: this.profile.user,
       status: this.isConnected() ? 'connected' : 'closed',
       sessionCount: this.sessions.size,
+      retainedJobCount: this.sessions.retainedJobCount,
       activeChannels: this.activeChannels,
       connectedAt: this.connectedAt || undefined,
       lastActivity: this.lastActivity,

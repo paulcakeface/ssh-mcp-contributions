@@ -17,6 +17,7 @@ const outputPager = new SessionOutputPager();
 /** What to append to the caller's confirmation for each outcome. */
 const CLOSE_NOTES: Record<CloseOutcome, string> = {
   closed: '',
+  acknowledged: '',
   unsignalled: COULD_NOT_SIGNAL,
   'stop-unconfirmed':
     ' The command was signalled but the channel had not closed in time, so it may still be running on the host.',
@@ -58,18 +59,20 @@ export function registerSessionTools(
     'list-sessions',
     {
       description: D["list-sessions"],
-      inputSchema: { profile: z.string().optional().describe('Profile name (uses default if omitted)') },
+      inputSchema: {
+        profile: z.string().optional().describe('Profile name (uses default if omitted)'),
+        includeCompleted: z.boolean().default(false).describe('Include bounded retained background job receipts'),
+      },
       annotations: { readOnlyHint: true },
     },
-    async ({ profile }) => {
-      const conn = registry.get(profile);
-      if (!conn || conn.listSessions().length === 0) {
-        return textResult('No active sessions.');
-      }
-      const sessions = conn.listSessions().map((s) => {
-        const info = s.toInfo();
-        return `${info.name} [${info.type}] status=${info.status} idle=${Math.round((Date.now() - info.lastActivity.getTime()) / 1000)}s`;
-      });
+    async ({ profile, includeCompleted }) => {
+      const infos = registry.get(profile)?.listSessionInfo(includeCompleted) ?? [];
+      if (infos.length === 0) return textResult(includeCompleted ? 'No active or retained sessions.' : 'No active sessions.');
+      const sessions = infos.map(info => [info.name, '[' + info.type + ']', 'status=' + info.status,
+        'idle=' + Math.round((Date.now() - info.lastActivity.getTime()) / 1000) + 's',
+        'id=' + info.id, ...(info.jobState ? ['jobState=' + info.jobState, 'exitCode=' + (info.exitCode ?? 'unknown')] : []),
+        ...(info.signal ? ['signal=' + info.signal] : []),
+        ...(info.stopOutcome ? ['stopOutcome=' + info.stopOutcome] : [])].join(' '));
       return textResult(sessions.join('\n'));
     },
   );
@@ -110,7 +113,7 @@ export function registerSessionTools(
           synthetic: !isBackground,
         },
         async (rt) => {
-          await rt.conn.openSession({
+          const session = await rt.conn.openSession({
             name: cleanName,
             type,
             command: isBackground ? rt.command : command,
@@ -121,7 +124,7 @@ export function registerSessionTools(
           });
           return {
             audited: syntheticSuccess(rt.profileName),
-            output: textResult(`Session "${cleanName}" opened on ${rt.conn.profile.name} (${type}).`),
+            output: textResult(`Session "${cleanName}" opened on ${rt.conn.profile.name} (${type}). id=${session.id}`),
           };
         },
       );
@@ -135,11 +138,12 @@ export function registerSessionTools(
       description: D["close-session"],
       inputSchema: {
         name: z.string().describe('Session name to close'),
+        sessionId: z.string().max(64).optional().describe('Expected session ID; refuses a name reused by a different job'),
         profile: z.string().optional().describe('Profile name'),
       },
       annotations: { destructiveHint: true },
     },
-    async ({ name, profile }, ctx) => {
+    async ({ name, sessionId, profile }, ctx) => {
       const cleanName = sanitizeSessionName(name);
       // Both the profile name and the connection are resolved inside the try below. They
       // used to be resolved above it, so a refusal — an unconfigured server, an unknown
@@ -154,18 +158,23 @@ export function registerSessionTools(
       try {
         profileName = defaultProfileName(profile);
         toolCtx.profile = profileName;
-        const conn = await resolveConn(profile);
-        // Recorded with the session's kind, as `open-session` encodes its type.
-        command = sessionReleaseCommand(sessionKind(conn.getSession(cleanName)), cleanName);
-        const outcome = await conn.closeSession(cleanName);
+        const conn = registry.get(profile) ?? await resolveConn(profile);
+        const job = conn.getJob(cleanName, sessionId);
+        command = sessionReleaseCommand(job?.info.type ?? sessionKind(conn.getSession(cleanName)), cleanName);
+        const outcome = await conn.closeSession(cleanName, sessionId);
         await auditResult(toolCtx, profileName, command, RELEASE, {
           stdout: '',
           stderr: '',
-          exitCode: outcome === 'closed' ? 0 : 1,
+          exitCode: outcome === 'closed' || outcome === 'acknowledged' ? 0 : 1,
           durationMs: Date.now() - startedAt,
           profile: profileName,
         });
-        return textResult(`Session "${cleanName}" closed.${CLOSE_NOTES[outcome]}`);
+        if (outcome === 'acknowledged') {
+          return textResult('Retained job "' + cleanName + '" receipt acknowledged; no remote signal sent. Prior state: ' + (job?.info.jobState ?? 'unknown') + '.');
+        }
+        const finalState = conn.getJob(cleanName)?.info.jobState;
+        const note = outcome === 'closed' && finalState === 'unknown' ? ' Remote outcome unknown; inspect the job before retrying.' : '';
+        return textResult('Session "' + cleanName + '" closed.' + CLOSE_NOTES[outcome] + note);
       } catch (err) {
         await auditFailure(toolCtx, profileName, { command }, 'safe', err);
         throw err;
@@ -180,6 +189,7 @@ export function registerSessionTools(
       description: D["read-session-output"],
       inputSchema: {
         name: z.string().describe('Background session name'),
+        sessionId: z.string().max(64).optional().describe('Expected session ID; refuses a name reused by a different job'),
         lines: z.number().int().min(1).max(10000).default(50).describe('Number of recent lines to read when not paging'),
         stream: z.enum(['stdout', 'stderr']).default('stdout').describe('Background output stream'),
         pageSize: z.number().int().min(2).max(8000).optional().describe('Start a frozen redacted output snapshot, or set the size of a continuation page (UTF-16 units)'),
@@ -188,16 +198,18 @@ export function registerSessionTools(
       },
       annotations: { readOnlyHint: true },
     },
-    async ({ name, lines, stream, pageSize, cursor, profile }) => {
-      const conn = await resolveConn(profile);
-      const session = conn.getSession(name);
-      if (!session || session.type !== 'background') {
-        return textResult(`Background session "${name}" not found.`);
+    async ({ name, sessionId, lines, stream, pageSize, cursor, profile }) => {
+      const job = registry.get(profile)?.getJob(name, sessionId);
+      if (!job || job.info.type !== 'background') {
+        return textResult('Background session "' + name + '" not found; absence does not prove the command never started.');
       }
+      const session = job.session;
+      if (!session) return textResult(JSON.stringify(job.info));
       if (session instanceof BackgroundSession) {
-        return textResult(pageSize !== undefined || cursor !== undefined
-          ? outputPager.page(session, stream, pageSize ?? 6000, cursor)
-          : outputPager.recent(session, stream, lines));
+        if (pageSize !== undefined || cursor !== undefined) return textResult(outputPager.page(session, stream, pageSize ?? 6000, cursor));
+        const output = outputPager.recent(session, stream, lines);
+        const info = session.toInfo();
+        return textResult(info.jobState === 'running' ? output : output + '\n[job id=' + info.id + ' state=' + info.jobState + ' exitCode=' + (info.exitCode ?? 'unknown') + (info.signal ? ' signal=' + info.signal : '') + (info.stopOutcome ? ' stopOutcome=' + info.stopOutcome : '') + ']');
       }
       return textResult(`Session "${name}" is not a background session.`);
     },
