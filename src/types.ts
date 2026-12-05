@@ -145,6 +145,7 @@ export interface ConnectionInfo {
   sessionCount: number;
   retainedJobCount?: number;
   activeChannels: number;
+  activeOperations?: number;
   connectedAt?: Date;
   lastActivity?: Date;
 }
@@ -307,6 +308,7 @@ export interface SftpUploadOpts {
   remotePath: string;
   content: string | Buffer;
   mode?: number;
+  abortSignal?: AbortSignal;
 }
 
 export interface SftpDownloadOpts {
@@ -314,6 +316,7 @@ export interface SftpDownloadOpts {
   remotePath: string;
   /** Byte cap for the download. Defaults to the profile's maxOutputBytes. */
   maxBytes?: number;
+  abortSignal?: AbortSignal;
 }
 
 export interface SftpStat {

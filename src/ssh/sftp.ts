@@ -1,6 +1,6 @@
 import ssh2 from 'ssh2';
 import type { FileEntryWithStats, SFTPWrapper, Attributes } from 'ssh2';
-import { Readable, type Writable } from 'node:stream';
+import { Readable, Writable } from 'node:stream';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path/posix';
@@ -321,12 +321,18 @@ export function callbackBeforeDeadline<T>(
   opts: DeadlineOptions,
   label: string,
   start: (callback: (err?: Error, value?: T) => void) => void,
+  disposeLateValue?: (value: T) => void,
 ): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     let settled = false;
+    let abandoned = false;
     const finish = (err?: Error, value?: T) => {
-      if (settled) return;
+      if (settled) {
+        if (abandoned && !err && value !== undefined) disposeLateValue?.(value);
+        return;
+      }
       settled = true;
+      abandoned = !!err;
       clearTimeout(timer);
       opts.abortSignal?.removeEventListener('abort', abort);
       if (err) reject(err);
@@ -424,32 +430,52 @@ export function publishRemote(
 export class SftpClient {
   constructor(private conn: SSHConnection) {}
 
-  private async withSftp<T>(fn: (sftp: SFTPWrapper) => Promise<T>): Promise<T> {
-    // ensureConnected lives inside the retry: Dropbear drops the whole
-    // connection under SFTP channel churn, so an attempt can fail because the
-    // link died rather than because the channel was refused. Re-establishing
-    // before each attempt covers both.
-    const sftp = await openWithRetry(async () => {
-      await this.conn.ensureConnected();
-      const client = this.conn.getClient();
-      return new Promise<SFTPWrapper>((resolve, reject) => {
-        client.sftp((err, handle) => {
-          if (err) {
-            reject(new Error(`SFTP error: ${err.message}`));
-            return;
-          }
-          resolve(handle);
-        });
-      });
-    });
+  private async withSftp<T>(opts: DeadlineOptions, fn: (sftp: SFTPWrapper) => Promise<T>): Promise<T> {
+    opts.abortSignal?.throwIfAborted();
+    const release = this.conn.acquireActivity();
     try {
-      return await fn(sftp);
+      // Retry subsystem admission only, never the file operation. The deadline
+      // also closes a late handle rather than dispatching work on it.
+      const sftp = await openWithRetry(async () => {
+        opts.abortSignal?.throwIfAborted();
+        await this.conn.ensureConnected();
+        opts.abortSignal?.throwIfAborted();
+        return callbackBeforeDeadline<SFTPWrapper>(
+          { ...opts, idleTimeoutMs: Math.min(opts.idleTimeoutMs, this.conn.profile.timeout) },
+          'SFTP channel open',
+          (callback) => this.conn.getClient().sftp((err, handle) =>
+            callback(err ? new Error('SFTP error: ' + err.message) : undefined, handle)),
+          (late) => { try { late.end(); } catch { /* already disconnected */ } },
+        );
+      }, { shouldRetry: err => !(err instanceof DeadlineExceededError) && !opts.abortSignal?.aborted });
+
+      // ssh2.end() sends CHANNEL_CLOSE; it is not the peer acknowledgement.
+      // Observe close from acquisition, including disconnect during transfer.
+      let closed = false;
+      let resolveClose!: () => void;
+      const peerClose = new Promise<void>(resolve => { resolveClose = resolve; });
+      const onClose = () => { closed = true; resolveClose(); };
+      sftp.once('close', onClose);
+      try {
+        opts.abortSignal?.throwIfAborted();
+        return await fn(sftp);
+      } finally {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          if (!closed) {
+            try { sftp.end(); } catch { /* wait for close or the bound */ }
+            await Promise.race([peerClose, new Promise<void>(resolve => {
+              timer = setTimeout(resolve, Math.min(opts.idleTimeoutMs, 1000));
+            })]);
+            if (!closed) console.error('Warning: SFTP channel close unconfirmed after bounded wait');
+          }
+        } finally {
+          if (timer) clearTimeout(timer);
+          sftp.removeListener('close', onClose);
+        }
+      }
     } finally {
-      // Every client.sftp() opens a new subsystem channel. Without end() they
-      // accumulate for the life of the connection until the server's MaxSessions
-      // limit (OpenSSH default: 10) is hit, after which no channel — SFTP, exec
-      // or shell — can be opened on this connection any more.
-      try { sftp.end(); } catch { /* already torn down */ }
+      release();
     }
   }
 
@@ -467,13 +493,18 @@ export class SftpClient {
    * The streaming path with the opposite trade-offs is uploadFile().
    */
   async upload(opts: SftpUploadOpts): Promise<void> {
-    return this.withSftp(async (sftp) => {
-      return new Promise<void>((resolve, reject) => {
-        const stream = sftp.createWriteStream(opts.remotePath, { mode: opts.mode || 0o644 });
-        stream.on('error', reject);
-        stream.on('close', resolve);
-        stream.end(Buffer.isBuffer(opts.content) ? opts.content : Buffer.from(opts.content));
-      });
+    const body = Buffer.isBuffer(opts.content) ? opts.content : Buffer.from(opts.content);
+    const bounds = {
+      maxBytes: this.conn.profile.transferMaxBytes,
+      idleTimeoutMs: this.conn.profile.transferTimeoutMs,
+      abortSignal: opts.abortSignal,
+    };
+    assertBounds(bounds.idleTimeoutMs, bounds.maxBytes, 'SFTP upload');
+    if (body.length > bounds.maxBytes) throw new Error('SFTP upload exceeds the transfer byte limit');
+    await this.withSftp(bounds, async (sftp) => {
+      await transfer(Readable.from([body]), sftp.createWriteStream(opts.remotePath, {
+        mode: opts.mode || 0o644,
+      }), bounds, 'upload');
     });
   }
 
@@ -492,7 +523,7 @@ export class SftpClient {
    */
   async uploadFile(source: Readable, remotePath: string, opts: UploadFileOptions): Promise<number> {
     assertBounds(opts.idleTimeoutMs, opts.maxBytes, 'SFTP upload');
-    return this.withSftp(async (sftp) => {
+    return this.withSftp(opts, async (sftp) => {
       const exists = async () => callbackBeforeDeadline<boolean>(opts, 'SFTP upload stat', (callback) => {
         sftp.stat(remotePath, (err) => {
           if (!err) callback(undefined, true);
@@ -613,7 +644,7 @@ export class SftpClient {
    */
   async downloadFile(remotePath: string, destination: Writable, opts: TransferBounds): Promise<number> {
     assertBounds(opts.idleTimeoutMs, opts.maxBytes, 'SFTP download');
-    return this.withSftp(async (sftp) => {
+    return this.withSftp(opts, async (sftp) => {
       const size = await callbackBeforeDeadline<number | undefined>(opts, 'SFTP download stat', (callback) => {
         sftp.stat(remotePath, (err, stats) => callback(undefined, err ? undefined : stats?.size));
       });
@@ -627,52 +658,34 @@ export class SftpClient {
 
   async download(opts: SftpDownloadOpts): Promise<Buffer> {
     const maxBytes = opts.maxBytes ?? this.conn.profile.maxOutputBytes;
-
-    return this.withSftp(async (sftp) => {
-      // Refuse before transferring anything when the size is known up front.
-      //
-      // Bounded, because this promise had no reject path and no timeout: a
-      // server that accepted SSH_FXP_STAT and never answered left this tool
-      // call suspended for the life of the connection, with no error and
-      // nothing for a caller to act on. That is the same shape as #197 on the
-      // exec side. The bound is the profile's command timeout, which is what
-      // every other step of a tool call already answers to; an unanswerable
-      // stat now falls through to the streaming cap below, exactly as an
-      // unavailable one always did.
-      const size = await callbackBeforeDeadline<number | undefined>(
-        { idleTimeoutMs: this.conn.profile.timeout },
-        'SFTP download stat',
-        (callback) => {
-          sftp.stat(opts.remotePath, (err, stats) => callback(undefined, err ? undefined : stats?.size));
-        },
-      ).catch(() => undefined);
-      if (size !== undefined && size > maxBytes) {
-        throw new Error(
-          `Refusing to download ${opts.remotePath}: ${size} bytes exceeds the ${maxBytes} byte limit ` +
-          `(commandMaxOutputBytes). Narrow the file or raise the limit for this profile.`,
-        );
-      }
-
-      return new Promise<Buffer>((resolve, reject) => {
-        const chunks: Buffer[] = [];
-        let received = 0;
-        const stream = sftp.createReadStream(opts.remotePath);
-        stream.on('data', (chunk: Buffer) => {
-          received += chunk.length;
-          // stat can be stale or unavailable (growing file, no permission), so
-          // enforce the cap on the stream too and stop reading immediately.
-          if (received > maxBytes) {
-            stream.destroy();
-            reject(new Error(
-              `Refusing to download ${opts.remotePath}: exceeded the ${maxBytes} byte limit while transferring.`,
-            ));
-            return;
-          }
-          chunks.push(chunk);
-        });
-        stream.on('error', reject);
-        stream.on('close', () => resolve(Buffer.concat(chunks)));
+    const bounds = { maxBytes, idleTimeoutMs: this.conn.profile.timeout, abortSignal: opts.abortSignal };
+    assertBounds(bounds.idleTimeoutMs, bounds.maxBytes, 'SFTP download');
+    return this.withSftp(bounds, async (sftp) => {
+      // A missing size remains non-fatal; actual bytes are bounded independently.
+      const size = await callbackBeforeDeadline<number | undefined>(bounds, 'SFTP download stat',
+        callback => sftp.stat(opts.remotePath, (err, stats) => callback(undefined, err ? undefined : stats?.size)),
+      ).catch(err => {
+        if (opts.abortSignal?.aborted) throw err;
+        return undefined;
       });
+      if (size !== undefined && size > maxBytes) {
+        throw new Error('Refusing to download ' + opts.remotePath + ': ' + size + ' bytes exceeds the ' +
+          maxBytes + ' byte limit (commandMaxOutputBytes). Narrow the file or raise the limit for this profile.');
+      }
+      const chunks: Buffer[] = [];
+      const sink = new Writable({ write(chunk, _encoding, callback) {
+        chunks.push(Buffer.from(chunk));
+        callback();
+      } });
+      try {
+        await transfer(sftp.createReadStream(opts.remotePath), sink, bounds, 'download');
+      } catch (error) {
+        if (error instanceof Error && error.message === 'SFTP file download exceeds the ' + maxBytes + ' byte transfer limit') {
+          throw new Error('Refusing to download ' + opts.remotePath + ': exceeded the ' + maxBytes + ' byte limit while transferring.');
+        }
+        throw error;
+      }
+      return Buffer.concat(chunks);
     });
   }
 
@@ -689,7 +702,7 @@ export class SftpClient {
     if (!Number.isInteger(opts.maxEntries) || opts.maxEntries < 1) {
       throw new Error('SFTP list: maxEntries must be a positive integer');
     }
-    return this.withSftp(async (sftp) => {
+    return this.withSftp(opts, async (sftp) => {
       const handle = await callbackBeforeDeadline<Buffer>(opts, 'SFTP list open', (callback) => {
         sftp.opendir(remotePath, (err, opened) => {
           callback(err ? new Error(`SFTP list error: ${err.message}`) : undefined, opened);
@@ -775,16 +788,13 @@ export class SftpClient {
   }
 
   async stat(remotePath: string): Promise<SftpStat> {
-    return this.withSftp(async (sftp) => {
-      return new Promise<SftpStat>((resolve, reject) => {
-        sftp.stat(remotePath, (err: Error | undefined, stats) => {
-          if (err) {
-            reject(new Error(`SFTP stat error: ${err.message}`));
-            return;
-          }
-          resolve(toSftpStat(remotePath, stats));
-        });
-      });
-    });
+    const opts = { idleTimeoutMs: this.conn.profile.timeout };
+    return this.withSftp(opts, async sftp =>
+      callbackBeforeDeadline<SftpStat>(opts, 'SFTP stat', callback => {
+        sftp.stat(remotePath, (err, stats) =>
+          callback(err ? new Error('SFTP stat error: ' + err.message) : undefined,
+            err ? undefined : toSftpStat(remotePath, stats)));
+      }),
+    );
   }
 }

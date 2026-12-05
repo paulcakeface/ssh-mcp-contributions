@@ -40,3 +40,20 @@ describe('reapOnce', () => {
     expect(good.reapExpiredSessions).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('active transfer leases', () => {
+  it('does not close an idle-looking connection while a transfer is pending', async () => {
+    const registry = new ConnectionRegistry(configWith('a'));
+    const conn = fakeConn();
+    const toInfo = vi.spyOn(conn, 'toInfo').mockReturnValue({
+      sessionCount: 0, lastActivity: new Date(0), activeOperations: 1,
+    } as ReturnType<typeof conn.toInfo>);
+    store(registry, 'a', conn);
+    registry.reapIdleConnections();
+    expect(conn.close).not.toHaveBeenCalled();
+    expect(registry.liveConnections()).toHaveLength(1);
+    toInfo.mockReturnValue({ sessionCount: 0, lastActivity: new Date(0), activeOperations: 0 } as ReturnType<typeof conn.toInfo>);
+    registry.reapIdleConnections();
+    expect(conn.close).toHaveBeenCalledTimes(1);
+  });
+});

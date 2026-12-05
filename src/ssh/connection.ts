@@ -110,6 +110,7 @@ export class SSHConnection {
   private credentials: ResolvedCredentials;
   private readonly sessions: SessionManager;
   private activeChannels = 0;
+  private activeOperations = 0;
   private connecting: Promise<void> | null = null;
   /** Which connect() call currently owns `connecting`; see connect(). */
   private connectAttempt: symbol | null = null;
@@ -164,6 +165,20 @@ export class SSHConnection {
       onChannelOpened: () => { this.activeChannels++; },
       onChannelClosed: () => { this.activeChannels--; },
     });
+  }
+
+  /** A pending or active operation must survive the idle connection reaper. */
+  acquireActivity(): () => void {
+    if (this.retired) throw new OperatorError(RETIRED_BY_RELOAD);
+    this.activeOperations++;
+    this.lastActivity = new Date();
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.activeOperations--;
+      this.lastActivity = new Date();
+    };
   }
 
   /** Read live on every use: policy is evaluated against this, per command. */
@@ -638,6 +653,7 @@ export class SSHConnection {
       sessionCount: this.sessions.size,
       retainedJobCount: this.sessions.retainedJobCount,
       activeChannels: this.activeChannels,
+      activeOperations: this.activeOperations,
       connectedAt: this.connectedAt || undefined,
       lastActivity: this.lastActivity,
     };

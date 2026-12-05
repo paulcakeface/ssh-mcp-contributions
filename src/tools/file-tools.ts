@@ -71,7 +71,7 @@ export function registerFileTools(
           preCheck: () => { sanitizeRemotePath(remotePath); },
         },
         async (rt) => {
-          await new SftpClient(rt.conn).upload({ remotePath, content });
+          await new SftpClient(rt.conn).upload({ remotePath, content, abortSignal: rt.abortSignal });
           return {
             audited: syntheticSuccess(rt.profileName),
             // utf8 bytes, matching the count the approved string already carries —
@@ -107,7 +107,7 @@ export function registerFileTools(
           preCheck: () => { sanitizeRemotePath(remotePath); },
         },
         async (rt) => {
-          const data = await new SftpClient(rt.conn).download({ remotePath });
+          const data = await new SftpClient(rt.conn).download({ remotePath, abortSignal: rt.abortSignal });
           // This tool returns redacted text, never arbitrary binary data. The
           // default Buffer decoder silently replaces invalid byte sequences.
           // Preserve a real UTF-8 BOM and legitimate replacement characters,

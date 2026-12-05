@@ -100,3 +100,35 @@ describe('bounded interactive output and active-command lifetime', () => {
     expect(session.isExpired()).toBe(true);
   });
 });
+
+describe('interactive channel teardown', () => {
+  it('waits for acknowledged close and blocks another command during teardown', async () => {
+    const { session, channel } = fixture();
+    let settled = false;
+    const first = session.close().then(result => { settled = true; return result; });
+    const second = session.close();
+    await Promise.resolve();
+    await Promise.resolve();
+    const premature = settled;
+    const endCalls = channel.end.mock.calls.length;
+    await expect(session.run('echo should-not-run', 100)).rejects.toThrow(/not active/);
+    channel.emit('close');
+    expect(await first).toBe('closed');
+    expect(await second).toBe('closed');
+    expect(premature).toBe(false);
+    expect(endCalls).toBe(1);
+    expect(channel.listenerCount('close')).toBe(1);
+  });
+
+  it('does not claim acknowledged closure when the peer never closes', async () => {
+    vi.useFakeTimers();
+    try {
+      const { session, channel } = fixture();
+      const result = session.close();
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(await result).toBe('stop-unconfirmed');
+      expect(channel.listenerCount('close')).toBe(1);
+      await expect(session.run('echo should-not-run', 100)).rejects.toThrow(/not active/);
+    } finally { vi.useRealTimers(); }
+  });
+});

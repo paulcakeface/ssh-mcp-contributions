@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { randomUUID } from 'node:crypto';
 import { SSHConnection } from '../../src/ssh/connection.js';
 import { SftpClient } from '../../src/ssh/sftp.js';
 import { resolveCredentials } from '../../src/config/credential-resolver.js';
@@ -31,8 +32,8 @@ interface Target {
 }
 
 const TARGETS: Target[] = [
-  { name: 'alpine', port: 2226, user: 'alpineuser', password: 'alpinepass', acceptsEnv: true },
-  { name: 'dropbear', port: 2227, user: 'dropuser', password: 'droppass', acceptsEnv: false },
+  { name: 'alpine', port: Number(process.env.SSH_MCP_TEST_ALPINE_PORT ?? 2226), user: 'alpineuser', password: 'alpinepass', acceptsEnv: true },
+  { name: 'dropbear', port: Number(process.env.SSH_MCP_TEST_DROPBEAR_PORT ?? 2227), user: 'dropuser', password: 'droppass', acceptsEnv: false },
 ];
 
 function profileFor(t: Target): Profile {
@@ -218,6 +219,39 @@ for (const target of TARGETS) {
 
       await conn.closeSession(`${target.name}-bg`).catch(() => {});
     }, 20000);
+
+    it('waits for interactive shell teardown before immediately opening another channel', async () => {
+      for (let i = 0; i < 8; i++) {
+        const name = `${target.name}-release-${i}`;
+        const session = await conn.openSession({ name, type: 'interactive' });
+        expect((await session.run('true')).exitCode).toBe(0);
+        expect(await conn.closeSession(name)).toBe('closed');
+        expect(conn.toInfo().activeChannels).toBe(0);
+        const next = await conn.exec('id -un');
+        expect(next.exitCode).toBe(0);
+        expect(next.stdout.trim()).toBe(target.user);
+      }
+    }, 60000);
+
+    // Repeated real subsystem teardown followed by an exec on the same
+    // transport: a single round-trip did not expose intermittent channel
+    // churn on Dropbear. Use unique disposable paths, never retry exec on an
+    // uncertain outcome, and assert the cleanup acknowledgement too.
+    it('releases repeated SFTP channels before subsequent execs', async () => {
+      const sftp = new SftpClient(conn);
+      const prefix = `/tmp/compat-lifecycle-${randomUUID()}`;
+      for (let i = 0; i < 8; i++) {
+        const remotePath = `${prefix}-${i}.txt`;
+        const content = `lifecycle round ${i} on ${target.name}`;
+        await sftp.upload({ remotePath, content });
+        const afterUpload = await conn.exec('id -un');
+        expect(afterUpload.exitCode, `upload round ${i}`).toBe(0);
+        expect(afterUpload.stdout.trim()).toBe(target.user);
+        expect(await sftp.download({ remotePath })).toEqual(Buffer.from(content));
+        const cleanup = await conn.exec(`rm -f ${remotePath}`);
+        expect(cleanup.exitCode, `download round ${i}`).toBe(0);
+      }
+    }, 60000);
 
     it('transfers a file over SFTP', async () => {
       // Dropbear ships no SFTP subsystem of its own; the image supplies
