@@ -1,4 +1,5 @@
 import type { ClientChannel } from 'ssh2';
+import { StringDecoder } from 'node:string_decoder';
 import { randomBytes } from 'crypto';
 import type { CommandResult, SessionInfo, SessionStatus } from '../types.js';
 import { tracer } from '../observability/tracer.js';
@@ -176,6 +177,8 @@ export class InteractiveSession extends Session {
 
     return new Promise((resolve, reject) => {
       let buffer = '';
+      // A command response may split any UTF-8 character across SSH packets.
+      const decoder = new StringDecoder('utf8');
       let resolved = false;
       // Assigned below; declared here so every settle path can detach it.
       let detachAbort = () => { /* no abort signal */ };
@@ -199,7 +202,7 @@ export class InteractiveSession extends Session {
 
       const dataHandler = (data: Buffer) => {
         const prevLength = buffer.length;
-        buffer += data.toString();
+        buffer += decoder.write(data);
         if (buffer.length > InteractiveSession.MAX_OUTPUT * 2) {
           buffer = buffer.slice(-InteractiveSession.MAX_OUTPUT * 2);
         }
@@ -332,13 +335,14 @@ export class BackgroundSession extends Session {
   constructor(id: string, name: string, profile: string, stream: ClientChannel, ttlMs: number, maxLifetimeMs?: number) {
     super(id, name, profile, 'background', ttlMs, maxLifetimeMs);
     this.stream = stream;
+    const decoder = new StringDecoder('utf8');
     stream.on('data', (data: Buffer) => {
       // Splitting each chunk independently corrupted the output twice over: a
       // line spanning two chunks became two entries (readOutput joins with
       // '\n', inventing a break that was never in the stream), and a chunk
       // ending on '\n' produced a trailing '' entry, so a blank line was
       // inserted between every chunk. Carry the incomplete tail instead.
-      const text = this.partialLine + data.toString();
+      const text = this.partialLine + decoder.write(data);
       const lines = text.split('\n');
       this.partialLine = lines.pop() ?? '';
       for (const line of lines) {
@@ -349,7 +353,8 @@ export class BackgroundSession extends Session {
       this.touch();
     });
     stream.on('close', (code: number) => {
-      // Flush a final line that never got its newline.
+      // Flush any incomplete UTF-8 only at end of stream, then the final line.
+      this.partialLine += decoder.end();
       if (this.partialLine) {
         this.ringBuffer.push(this.partialLine);
         this.ringBytes += this.partialLine.length + 1;

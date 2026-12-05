@@ -11,8 +11,8 @@ import { makeProfile } from '../../fixtures/profile.js';
  * the final trim.
  */
 
-let stdoutChunks: string[];
-let stderrChunks: string[];
+let stdoutChunks: (string | Buffer)[];
+let stderrChunks: (string | Buffer)[];
 
 beforeEach(() => {
   stdoutChunks = [];
@@ -31,8 +31,8 @@ beforeEach(() => {
         // `exec()` attaches its listeners in the promise continuation, so the
         // data has to arrive on a later tick than the callback.
         setTimeout(() => {
-          for (const chunk of stdoutChunks) channel.emit('data', Buffer.from(chunk));
-          for (const chunk of stderrChunks) channel.stderr.emit('data', Buffer.from(chunk));
+          for (const chunk of stdoutChunks) channel.emit('data', Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          for (const chunk of stderrChunks) channel.stderr.emit('data', Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
           channel.emit('close', 0, null);
         }, 1);
       }
@@ -185,5 +185,36 @@ describe('exec() discloses every omitted part of command output', () => {
     expect(output.isError).toBe(true);
     expect(output.content[0].text).toContain('[exit 7]');
     expect(output.content[0].text).toMatch(/\[output truncated: stdout omitted 3 UTF-16 code units from the start\]$/);
+  });
+});
+
+
+describe('exec() decodes UTF-8 across SSH chunk boundaries', () => {
+  const chunks = (text: string) => Array.from(Buffer.from(text), byte => Buffer.from([byte]));
+
+  it('preserves multibyte characters independently on stdout and stderr', async () => {
+    stdoutChunks = chunks('café £ \u{1f680}\n');
+    stderrChunks = chunks('警告 — \u{1f9ea}\n');
+    const result = await exec({ maxOutputBytes: 1000 });
+    expect(result.stdout).toBe('café £ \u{1f680}\n');
+    expect(result.stderr).toBe('警告 — \u{1f9ea}\n');
+    expect(result.truncation).toBeUndefined();
+  });
+
+  it('counts decoded code units, not individual wire bytes, at the tail cap', async () => {
+    stdoutChunks = chunks('café\n\u{1f680}\n');
+    const result = await exec({ maxOutputBytes: 3, outputTruncation: 'tail' });
+    expect(result.stdout).toBe('\u{1f680}\n');
+    expect(result.truncation).toEqual({
+      mode: 'tail', stdoutOmittedChars: 5, stderrOmittedChars: 0,
+    });
+  });
+
+  it('flushes genuinely incomplete UTF-8 at end of each stream', async () => {
+    stdoutChunks = [Buffer.from([0xf0, 0x9f]), Buffer.from([0x9a])];
+    stderrChunks = [Buffer.from([0xe2]), Buffer.from([0x82])];
+    const result = await exec({ maxOutputBytes: 1000 });
+    expect(result.stdout).toBe('\ufffd');
+    expect(result.stderr).toBe('\ufffd');
   });
 });
