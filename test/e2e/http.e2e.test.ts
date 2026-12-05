@@ -59,13 +59,17 @@ function httpPost(path: string, body: string, headers: Record<string, string>): 
   });
 }
 
-async function connectClient(): Promise<Client> {
+async function connectTransportClient(): Promise<{ client: Client; transport: StreamableHTTPClientTransport }> {
   const client = new Client({ name: 'e2e-http', version: '0.0.0' }, { capabilities: {} });
   const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${PORT}/`), {
     requestInit: { headers: { authorization: `Bearer ${BEARER}` } },
   });
   await client.connect(transport);
-  return client;
+  return { client, transport };
+}
+
+async function connectClient(): Promise<Client> {
+  return (await connectTransportClient()).client;
 }
 
 beforeAll(async () => {
@@ -165,4 +169,62 @@ describe.skipIf(!available)('E2E — HTTP transport', () => {
     await second.close();
     await third.close();
   }, 40000);
+
+  // Remote SSH jobs belong to the process-wide registry, not to the MCP
+  // transport session. Chat clients can initialize a fresh transport per call.
+  it('retains a named background SSH session after the creating MCP session is deleted', async () => {
+    const name = 'native-http-reconnect';
+    const first = await connectTransportClient();
+    let second: Awaited<ReturnType<typeof connectTransportClient>> | undefined;
+    const textOf = (result: any) => (result.content ?? []).map((part: any) => part.text ?? '').join('\n');
+    try {
+      const expected = await first.client.callTool({
+        name: 'read-command', arguments: { command: 'cat /etc/hostname' },
+      });
+      expect(expected.isError).toBeFalsy();
+      const hostname = textOf(expected).trim();
+      expect(hostname.length).toBeGreaterThan(0);
+
+      const opened = await first.client.callTool({
+        name: 'open-session',
+        arguments: { name, type: 'background', command: 'timeout 30 tail -f /etc/hostname', ttlMs: 45000 },
+      });
+      expect(opened.isError, textOf(opened)).toBeFalsy();
+      expect(textOf(opened)).toContain('opened');
+      const before = await first.client.callTool({ name: 'list-sessions', arguments: {} });
+      expect(textOf(before)).toContain(name);
+
+      const firstId = first.transport.sessionId;
+      expect(firstId).toBeTruthy();
+      await first.transport.terminateSession();
+      await first.client.close();
+
+      second = await connectTransportClient();
+      expect(second.transport.sessionId).toBeTruthy();
+      expect(second.transport.sessionId).not.toBe(firstId);
+      const after = await second.client.callTool({ name: 'list-sessions', arguments: {} });
+      expect(textOf(after)).toContain(name);
+      await expect.poll(async () => {
+        const result = await second!.client.callTool({
+          name: 'read-session-output', arguments: { name, lines: 10 },
+        });
+        expect(result.isError).toBeFalsy();
+        return textOf(result);
+      }, { timeout: 5000, interval: 100 }).toContain(hostname);
+
+      const closed = await second.client.callTool({ name: 'close-session', arguments: { name } });
+      expect(closed.isError, textOf(closed)).toBeFalsy();
+      expect(textOf(closed)).toBe(`Session "${name}" closed.`);
+      const remaining = await second.client.callTool({ name: 'list-sessions', arguments: {} });
+      expect(textOf(remaining)).not.toContain(name);
+    } finally {
+      // The remote command also has its own finite timeout if a client vanishes.
+      if (second) {
+        await second.client.callTool({ name: 'close-session', arguments: { name } }).catch(() => {});
+        await second.client.close();
+      }
+      await first.client.close().catch(() => {});
+    }
+  }, 40000);
+
 });
