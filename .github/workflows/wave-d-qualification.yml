@@ -1,0 +1,106 @@
+name: Wave D qualification
+on:
+  push:
+    branches: [ci/wave-d-qualification]
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: SSH tests (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - name: 01-explicit-output-truncation
+            sha: 916e91576fcccbbd38eaf2026c75c35101b0cf0c
+            tree: 1a306e0e1cb5a7fa814c458083671d39a3ee14c9
+          - name: 02-native-http-continuity
+            sha: ade8b386b0e34f458ceda5bf497972d08ec6e9a6
+            tree: 3cadf130b6ecec3f176015b6e95885a8804865a3
+          - name: 03-sftp-text-integrity
+            sha: 49af548335aa2a964b9a054c1d414c1171c9202c
+            tree: b5340dcf46c1bb9ded1b1c9bccf3d2b463dbfe07
+          - name: 04-streamed-utf8
+            sha: fedc12f0085dfc84fe82f6d6a8c71589364f8187
+            tree: 85a82c5f05146e0076f9ff00c31cc401546071b8
+          - name: 05-interactive-command-framing
+            sha: 8f26c765bac001ea00fbdcadf16b58bff63095b7
+            tree: 3d6138a2f3aa3be2a012d435dd1d59b3a96d828a
+          - name: 06-bounded-background-output
+            sha: 8715aeb711a02cc1692c2cf1698e207647180f8c
+            tree: d348de62c5b4f2f3a7aaee94fe33929539b5c08f
+          - name: 07-background-job-recovery
+            sha: 9eb9793eaf47e440fa62ad2918bd83a9b005c994
+            tree: 2b79cbb1b5a0f0dafecaf9cef26a38889762c31b
+          - name: 08-interactive-output-liveness
+            sha: fe2262c94cdf55cfa5e359c9ab16fe5c000093c1
+            tree: ca5736da6c654320d82c6f767b1eddc1fb8ca82b
+          - name: 09-transfer-runtime-regressions
+            sha: e8b0ad56e5c6746f55ff9c741d079a3425de7077
+            tree: 008ef61297c1a43c8436e11862639d3b44923c59
+          - name: 10-sftp-channel-lifecycle
+            sha: 21aa71d3f9c5a9b0dd947914ba82ebce9ce855dc
+            tree: 2e8b7385e7cd11a324fd40de7659abfe17ad6470
+          - name: 11-ssh-tcp-no-delay
+            sha: 4c3539e882338ab9c432936928b7844cf9bbb20d
+            tree: 00825097234c6c4c48d3d626fd7c8b3eeac4e8ba
+          - name: combined-wave-d
+            sha: 370ba5e1de595ab7ded5a788782b77f25844f6d2
+            tree: 87658238d340f5aeb232d1a08e5a262b50140d21
+    env:
+      SSH_MCP_DISABLE_MAIN: "1"
+      SSH_MCP_REQUIRE_SERVERS: "1"
+      SSH_MCP_ADMIN_PASSWORD: secret
+      SSH_MCP_OPERATOR_PASSWORD: oppass
+      SSH_MCP_VIEWER_PASSWORD: viewpass
+      SSH_MCP_ADMIN_SUDO_PASSWORD: secret
+      SSH_MCP_OPERATOR_SUDO_PASSWORD: oppass
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - name: Verify exact reviewed source
+        env:
+          EXPECTED_SHA: ${{ matrix.sha }}
+          EXPECTED_TREE: ${{ matrix.tree }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$EXPECTED_TREE"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 22
+      - run: corepack enable
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Pull public test fixtures
+        run: |
+          for attempt in 1 2 3; do
+            if docker compose --profile test pull --quiet; then exit 0; fi
+            sleep 15
+          done
+          exit 1
+      - name: Start isolated upstream test fixtures
+        run: docker compose --profile test up -d --build --wait
+      - name: Wait for every SSH test server
+        run: |
+          for port in 2222 2223 2224 2225 2226 2227 2228; do
+            ready=false
+            for attempt in $(seq 1 60); do
+              if nc -z 127.0.0.1 "$port"; then ready=true; break; fi
+              sleep 1
+            done
+            test "$ready" = true
+          done
+      - name: Full upstream test suite with required SSH fixtures
+        run: npm test
+      - name: Fixture diagnostics on failure
+        if: failure()
+        run: docker compose --profile test logs --tail=80
+      - name: Dispose of isolated fixtures
+        if: always()
+        run: docker compose --profile test down --volumes --remove-orphans
