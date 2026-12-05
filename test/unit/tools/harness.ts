@@ -4,7 +4,7 @@ import { registerTools, registerResources } from '../../../src/tools/registry.js
 import { PolicyEngine, DEFAULT_RULES, type PolicyRules } from '../../../src/policy/engine.js';
 import { AuditStore } from '../../../src/audit/store.js';
 import type { CommandResult, Profile } from '../../../src/types.js';
-import type { CloseOutcome } from '../../../src/ssh/session.js';
+import type { CloseOutcome, Session } from '../../../src/ssh/session.js';
 import { ConnectionRegistry } from '../../../src/ssh/connection-registry.js';
 import { defaultsFromArgv } from '../../../src/cli.js';
 import type { ToolDeps } from '../../../src/tools/pipeline.js';
@@ -61,6 +61,8 @@ export interface Harness {
   setCloseOutcome(outcome: CloseOutcome): void;
   /** Every `openSession` call the tool layer made, options included. */
   openSessionCalls: any[];
+  /** Inject a real session when exercising the output path. */
+  setSession(session: Session): void;
   /**
    * The JSON-RPC id of every `tools/call` the server received, as it came off the wire,
    * in order. What the audit record's `mcpRequestId` has to equal: read here rather
@@ -197,6 +199,7 @@ export async function createHarness(
     setExecError(error) { execError = error; },
     setApproval(value) { approve = value; },
     setCloseOutcome(outcome) { closeOutcome = outcome; },
+    setSession(session) { sessions.set(session.name, session); },
     holdNextExec() {
       heldExec = new Promise<void>((resolve) => {
         releaseHeldExec = () => { heldExec = undefined; releaseHeldExec = undefined; resolve(); };

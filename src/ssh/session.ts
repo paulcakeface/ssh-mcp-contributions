@@ -1,5 +1,6 @@
 import type { ClientChannel } from 'ssh2';
 import { StringDecoder } from 'node:string_decoder';
+import { BackgroundOutput, type BackgroundOutputSnapshot } from './background-output.js';
 import { randomBytes } from 'crypto';
 import type { CommandResult, SessionInfo, SessionStatus } from '../types.js';
 import { tracer } from '../observability/tracer.js';
@@ -373,92 +374,42 @@ export class InteractiveSession extends Session {
 
 export class BackgroundSession extends Session {
   private stream: ClientChannel;
-  private ringBuffer: string[] = [];
-  private ringBytes = 0;
-  private ringMax = 10_000;
-  /** Tail of the last chunk when it did not end on a line boundary. */
-  private partialLine = '';
+  private readonly stdoutOutput = new BackgroundOutput();
+  private readonly stderrOutput = new BackgroundOutput();
   private exitCode: number | null = null;
-  private static RING_CHAR_LIMIT = 100_000;
 
   constructor(id: string, name: string, profile: string, stream: ClientChannel, ttlMs: number, maxLifetimeMs?: number) {
     super(id, name, profile, 'background', ttlMs, maxLifetimeMs);
     this.stream = stream;
-    const decoder = new StringDecoder('utf8');
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
     stream.on('data', (data: Buffer) => {
-      // Splitting each chunk independently corrupted the output twice over: a
-      // line spanning two chunks became two entries (readOutput joins with
-      // '\n', inventing a break that was never in the stream), and a chunk
-      // ending on '\n' produced a trailing '' entry, so a blank line was
-      // inserted between every chunk. Carry the incomplete tail instead.
-      const text = this.partialLine + decoder.write(data);
-      const lines = text.split('\n');
-      this.partialLine = lines.pop() ?? '';
-      for (const line of lines) {
-        this.ringBuffer.push(line);
-        this.ringBytes += line.length + 1;
-      }
-      this.trimRingBuffer();
+      this.stdoutOutput.append(stdoutDecoder.write(data));
+      this.touch();
+    });
+    stream.stderr?.on('data', (data: Buffer) => {
+      this.stderrOutput.append(stderrDecoder.write(data));
       this.touch();
     });
     stream.on('close', (code: number) => {
-      // Flush any incomplete UTF-8 only at end of stream, then the final line.
-      this.partialLine += decoder.end();
-      if (this.partialLine) {
-        this.ringBuffer.push(this.partialLine);
-        this.ringBytes += this.partialLine.length + 1;
-        this.partialLine = '';
-        this.trimRingBuffer();
-      }
+      this.stdoutOutput.append(stdoutDecoder.end());
+      this.stderrOutput.append(stderrDecoder.end());
+      this.stdoutOutput.finish();
+      this.stderrOutput.finish();
       this.exitCode = code;
       this._status = this.isExpired() ? 'expired' : 'closed';
     });
   }
 
-  /**
-   * Evict from the head in one splice. Looping `shift()` moved every remaining
-   * element per evicted line, so a chatty process paid O(lines x buffer) on the
-   * shared event loop once the buffer was full.
-   */
-  private trimRingBuffer(): void {
-    let dropCount = 0;
-    let freed = 0;
-
-    while (
-      this.ringBytes - freed > BackgroundSession.RING_CHAR_LIMIT &&
-      dropCount < this.ringBuffer.length
-    ) {
-      freed += this.ringBuffer[dropCount].length + 1;
-      dropCount++;
-    }
-
-    const remaining = this.ringBuffer.length - dropCount;
-    if (remaining > this.ringMax) {
-      const extra = remaining - this.ringMax;
-      for (let i = 0; i < extra; i++) {
-        freed += this.ringBuffer[dropCount + i].length + 1;
-      }
-      dropCount += extra;
-    }
-
-    if (dropCount > 0) {
-      this.ringBuffer.splice(0, dropCount);
-      this.ringBytes -= freed;
-    }
+  readOutput(lines = 50): string {
+    // Polling a silent background job still counts as watching it.
+    this.touch();
+    return this.stdoutOutput.readTail(lines);
   }
 
-  readOutput(lines = 50): string {
-    // Reading a live session is a liveness signal, not a no-op: a caller polling
-    // it is watching the session. Without this touch, a background command whose
-    // output is redirected to a file emits nothing on the channel, so lastActivity
-    // froze at creation, the idle reaper closed the session under the caller's
-    // feet, and monitoring was indistinguishable from abandonment — measured as a
-    // job killed at exactly the 10-minute default while it was read every minute.
+  outputSnapshot(stream: 'stdout' | 'stderr' = 'stdout'): BackgroundOutputSnapshot {
     this.touch();
-    // Include the in-flight partial line so output that has not yet ended with
-    // a newline is still visible to a caller polling the session.
-    const all = this.partialLine ? [...this.ringBuffer, this.partialLine] : this.ringBuffer;
-    return all.slice(-lines).join('\n');
+    return (stream === 'stderr' ? this.stderrOutput : this.stdoutOutput).snapshot();
   }
 
   isRunning(): boolean {

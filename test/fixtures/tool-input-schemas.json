@@ -128,11 +128,33 @@
       },
       "lines": {
         "default": 50,
-        "description": "Number of recent lines to read",
-        "type": "number"
+        "description": "Number of recent lines to read when not paging",
+        "maximum": 10000,
+        "minimum": 1,
+        "type": "integer"
       },
       "profile": {
         "description": "Profile name",
+        "type": "string"
+      },
+      "stream": {
+        "default": "stdout",
+        "description": "Background output stream",
+        "enum": [
+          "stdout",
+          "stderr"
+        ],
+        "type": "string"
+      },
+      "pageSize": {
+        "description": "Start a frozen redacted output snapshot, or set the size of a continuation page (UTF-16 units)",
+        "maximum": 8000,
+        "minimum": 2,
+        "type": "integer"
+      },
+      "cursor": {
+        "description": "nextCursor from the previous page; omit to start a new snapshot",
+        "maxLength": 128,
         "type": "string"
       }
     },

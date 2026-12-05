@@ -66,11 +66,11 @@ const TOOL_ANNOTATIONS: Record<string, Record<string, boolean> | undefined> = {
 };
 
 /**
- * The input schemas the v1 SDK served (2.30.0's `tools/list`, `$schema` removed), one per
- * tool. The v2 migration was to change none of them; this file is the record of what
- * "none" means, captured from the base build rather than written from the source.
+ * Pinned tool input schemas, originally captured from v1 (2.30.0), with explicit
+ * subsequent contract changes such as optional background output paging fields.
+ * This remains an independent expectation, not a schema generated from current code.
  */
-const V1_INPUT_SCHEMAS: Record<string, Record<string, unknown>> = JSON.parse(
+const EXPECTED_INPUT_SCHEMAS: Record<string, Record<string, unknown>> = JSON.parse(
   readFileSync(new URL('../../fixtures/tool-input-schemas.json', import.meta.url), 'utf8'),
 );
 
@@ -81,14 +81,14 @@ describe('MCP tool metadata', () => {
     expect(Object.fromEntries(tools.map((t) => [t.name, t.annotations]))).toEqual(TOOL_ANNOTATIONS);
   });
 
-  it('serves the same input schema for every tool as the v1 SDK did', async () => {
+  it('serves the explicitly pinned input schema for every tool', async () => {
     h = await createHarness();
     const { tools } = await h.client.listTools();
     const served = Object.fromEntries(tools.map((t) => {
       const { $schema: _dialect, ...schema } = t.inputSchema as Record<string, unknown>;
       return [t.name, schema];
     }));
-    expect(served).toEqual(V1_INPUT_SCHEMAS);
+    expect(served).toEqual(EXPECTED_INPUT_SCHEMAS);
   });
 
   it('declares JSON Schema 2020-12 and no execution block, as the changeset says', async () => {
