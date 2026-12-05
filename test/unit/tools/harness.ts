@@ -125,6 +125,14 @@ export async function createHarness(
     },
     getSudoPassword: () => 'sudo-secret',
     getSession: (name: string) => sessions.get(name),
+    getJob: (name: string, expectedId?: string) => {
+      const session = sessions.get(name);
+      if (!session) return undefined;
+      const info = session.toInfo();
+      if (expectedId !== undefined && expectedId !== info.id) throw new Error('Session identity mismatch');
+      return { info, session };
+    },
+    listSessionInfo: () => [...sessions.values()].map(s => s.toInfo()),
     // Matches SSHConnection.listSessions(): Session objects, not SessionInfo —
     // the handler calls toInfo() itself.
     listSessions: () => [...sessions.values()],
@@ -135,6 +143,7 @@ export async function createHarness(
       // `{ name, type }` could not tell the two apart.
       openSessionCalls.push(opts);
       const session = {
+        id: name,
         toInfo: () => ({ id: name, name, profile: profile.name, type, status: 'active', createdAt: new Date(), lastActivity: new Date(), ttlMs: 1000 }),
         run: async (command: string) => { execCalls.push({ command }); return makeResult(command); },
         readOutput: () => 'session output line',

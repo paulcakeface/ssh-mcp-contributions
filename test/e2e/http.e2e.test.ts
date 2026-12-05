@@ -274,4 +274,48 @@ describe.skipIf(!available)('E2E — HTTP transport', () => {
     }
   }, 40000);
 
+  it('recovers a completed background job and exit status after MCP reconnect', async () => {
+    const name = 'native-http-job-receipt';
+    const first = await connectTransportClient();
+    let second: Awaited<ReturnType<typeof connectTransportClient>> | undefined;
+    const body = (r: any) => (r.content ?? []).map((p: any) => p.text ?? '').join('\n');
+    try {
+      const opened = await first.client.callTool({
+        name: 'open-session',
+        arguments: { name, type: 'background', command: "printf 'finished\\n'; exit 7", ttlMs: 30000 },
+      });
+      expect(opened.isError, body(opened)).toBeFalsy();
+      const sessionId = /id=([a-f0-9-]+)/.exec(body(opened))?.[1];
+      expect(sessionId).toBeTruthy();
+      await first.transport.terminateSession();
+      await first.client.close();
+      second = await connectTransportClient();
+      await expect.poll(async () => {
+        const r = await second!.client.callTool({
+          name: 'list-sessions', arguments: { includeCompleted: true },
+        });
+        expect(r.isError, body(r)).toBeFalsy();
+        return body(r);
+      }, { timeout: 5000, interval: 100 }).toMatch(/native-http-job-receipt.*jobState=failed exitCode=7/);
+      const read = await second.client.callTool({
+        name: 'read-session-output', arguments: { name, sessionId, pageSize: 100 },
+      });
+      expect(read.isError, body(read)).toBeFalsy();
+      expect(JSON.parse(body(read))).toMatchObject({ sessionId, output: 'finished', jobState: 'failed', exitCode: 7 });
+      const duplicate = await second.client.callTool({
+        name: 'open-session', arguments: { name, type: 'background', command: 'echo duplicate' },
+      });
+      expect(duplicate.isError).toBeTruthy();
+      expect(body(duplicate)).toContain('already exists');
+      const ack = await second.client.callTool({
+        name: 'close-session', arguments: { name, sessionId },
+      });
+      expect(ack.isError, body(ack)).toBeFalsy();
+      expect(body(ack)).toContain('receipt acknowledged');
+    } finally {
+      if (second) await second.client.close();
+      await first.client.close().catch(() => {});
+    }
+  }, 40000);
+
 });

@@ -44,12 +44,16 @@ let signalled: WireEntry[];
 let spans: RecordedSpan[];
 /** How long the stubbed server takes to answer the exec request. */
 let execDelayMs: number;
+let execCalls: number;
+let execFailures: Error[];
 /** How the channel it answers with differs from a signallable one. */
 let lateChannel: FakeChannelOptions;
 
 beforeEach(() => {
   signalled = [];
   execDelayMs = 300;
+  execCalls = 0;
+  execFailures = [];
   lateChannel = {};
   vi.resetModules();
   const recording = recordingTracer();
@@ -61,8 +65,10 @@ beforeEach(() => {
       exec(_cmd: string, _opts: unknown, cb: (err: Error | undefined, stream: unknown) => void) {
         // Bound now, not when the timer fires: a test that returns before its late channel
         // arrives must not have that channel write into the next test's array.
+        execCalls++;
+        const failure = execFailures.shift();
         const options = { ...lateChannel, id: 42, wire: signalled };
-        setTimeout(() => cb(undefined, fakeSsh2Channel({}, options).channel), execDelayMs);
+        setTimeout(() => failure ? cb(failure, undefined) : cb(undefined, fakeSsh2Channel({}, options).channel), execDelayMs);
       }
       end() { /* nothing to tear down */ }
     }
@@ -135,5 +141,42 @@ describe('a channel that arrives after the promise settled', () => {
     const conn = await connect();
     await expect(conn.exec('sleep 30', { timeoutMs: 80 })).rejects.toThrow(/timed out/i);
     expect(signalled.map((s) => s.name)).toEqual(['INT']);
+  });
+});
+
+describe('exec dispatch boundaries', () => {
+  it('does not retry an uncertain exec acknowledgement failure', async () => {
+    execDelayMs = 1;
+    execFailures = [new Error('Unable to exec')];
+    const conn = await connect();
+    await expect(conn.exec('echo once', { timeoutMs: 1000 })).rejects.toThrow(/outcome unknown/i);
+    expect(execCalls).toBe(1);
+  });
+  it('does not dispatch a retry after the request timed out during backoff', async () => {
+    execDelayMs = 1;
+    execFailures = [Object.assign(new Error('(SSH) Channel open failure: resource shortage'), { reason: 4 })];
+    const conn = await connect();
+    await expect(conn.exec('echo once', { timeoutMs: 30 })).rejects.toThrow(/timed out/i);
+    await new Promise(resolve => setTimeout(resolve, 300));
+    expect(execCalls).toBe(1);
+  });
+  it('does not send an already aborted command', async () => {
+    const abort = new AbortController();
+    abort.abort();
+    const conn = await connect();
+    await expect(conn.exec('echo once', { abortSignal: abort.signal })).rejects.toThrow(/aborted/i);
+    expect(execCalls).toBe(0);
+  });
+  it('settles cancellation while the channel acknowledgement is pending', async () => {
+    execDelayMs = 300;
+    const abort = new AbortController();
+    const conn = await connect();
+    const pending = conn.exec('echo once', { timeoutMs: 2000, abortSignal: abort.signal }).catch(error => error);
+    await vi.waitFor(() => expect(execCalls).toBe(1));
+    abort.abort();
+    const result = await Promise.race([pending, new Promise(resolve => setTimeout(() => resolve('still pending'), 100))]);
+    expect(result).toMatchObject({ message: expect.stringMatching(/aborted/i) });
+    await new Promise(resolve => setTimeout(resolve, 350));
+    expect(signalled.map(s => s.name)).toEqual(['INT']);
   });
 });

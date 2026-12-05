@@ -1,8 +1,9 @@
 import type { ClientChannel } from 'ssh2';
-import type { Profile, SessionOpts } from '../types.js';
+import type { Profile, SessionOpts, SessionInfo } from '../types.js';
 import { InteractiveSession, BackgroundSession, stripAnsi, type Session , type CloseOutcome } from './session.js';
 import { shellSingleQuote } from '../guard/sanitizer.js';
-import { openWithRetry } from './channel-retry.js';
+import { openWithRetry, ExecDispatchError, execMayRetry } from './channel-retry.js';
+import { terminateChannel } from './channel-signal.js';
 import { randomUUID } from 'crypto';
 
 /**
@@ -21,43 +22,125 @@ export interface SessionManagerDeps {
    */
   profile(): Profile;
   openShell(): Promise<ClientChannel>;
-  openExec(command: string): Promise<ClientChannel>;
+  openExec(command: string, canDispatch?: () => boolean): Promise<ClientChannel>;
   onChannelOpened(): void;
   onChannelClosed(): void;
 }
 
+export interface JobLookup {
+  info: SessionInfo;
+  session?: Session;
+}
+
+interface RetainedJob {
+  session?: BackgroundSession;
+  info: SessionInfo;
+  expiresAt: number;
+  released: boolean;
+}
+
+// Fixed receipt lifetime, independent of idle polling. A bounded process-local
+// history protects ordinary MCP reconnects, not server restarts.
+const JOB_RETENTION_MS = 15 * 60_000;
+const MAX_RETAINED_JOBS = 16;
+
 /** Owns the named sessions of a single SSH connection. */
 export class SessionManager {
   private sessions = new Map<string, Session>();
+  private pending = new Map<string, SessionInfo>();
+  private retained = new Map<string, RetainedJob>();
+  private generation = 0;
 
   constructor(private deps: SessionManagerDeps) {}
 
   get size(): number {
-    return this.sessions.size;
+    return this.sessions.size + [...this.pending.keys()].filter(name => !this.sessions.has(name)).length;
+  }
+
+  get retainedJobCount(): number {
+    this.pruneRetained();
+    return this.retained.size;
+  }
+
+  private pruneRetained(): void {
+    const now = Date.now();
+    for (const [name, job] of this.retained) {
+      if (job.expiresAt <= now) this.retained.delete(name);
+    }
+  }
+
+  private retain(session: BackgroundSession, released = false): void {
+    this.pruneRetained();
+    const old = this.retained.get(session.name);
+    if (old?.session === session && old.info.id === session.id) {
+      old.released ||= released;
+      return;
+    }
+    // Never overwrite a newer job that reused the name.
+    if (old || (this.sessions.has(session.name) && this.sessions.get(session.name) !== session) ||
+        (this.pending.has(session.name) && this.pending.get(session.name)!.id !== session.id)) return;
+    this.retainReceipt(session.toInfo(), released, session);
+  }
+
+  private retainReceipt(info: SessionInfo, released = false, session?: BackgroundSession): void {
+    this.pruneRetained();
+    const current = this.pending.get(info.name) ?? this.sessions.get(info.name)?.toInfo();
+    if ((current && current.id !== info.id) || this.retained.has(info.name)) return;
+    this.retained.set(info.name, { session, info, expiresAt: Date.now() + JOB_RETENTION_MS, released });
+    while (this.retained.size > MAX_RETAINED_JOBS) {
+      const oldest = this.retained.keys().next().value;
+      if (oldest === undefined) break;
+      this.retained.delete(oldest);
+    }
   }
 
   async open(opts: SessionOpts): Promise<Session> {
     const profile = this.deps.profile();
-
-    if (this.sessions.size >= profile.sessionMaxPerConnection) {
-      throw new Error(
-        `Session limit reached for ${profile.name} (max: ${profile.sessionMaxPerConnection})`,
-      );
+    this.pruneRetained();
+    const existing = this.sessions.get(opts.name);
+    const pending = this.pending.get(opts.name);
+    const retained = this.retained.get(opts.name);
+    if (existing || pending || (retained && !retained.released)) {
+      const info = existing?.toInfo() ?? pending ?? (retained!.session?.toInfo() ?? retained!.info);
+      throw new Error('Session "' + opts.name + '" already exists on ' + profile.name +
+        ' (id=' + info.id + ', state=' + (info.jobState ?? info.status) +
+        '). Inspect the existing session or acknowledge its terminal receipt before reusing this name.');
     }
-    if (this.sessions.has(opts.name)) {
-      throw new Error(`Session "${opts.name}" already exists on ${profile.name}`);
+    if (this.size >= profile.sessionMaxPerConnection) {
+      throw new Error('Session limit reached for ' + profile.name + ' (max: ' + profile.sessionMaxPerConnection + ')');
     }
-
+    if (opts.type === 'background' && !opts.command) throw new Error('Background sessions require a command');
     const ttlMs = opts.ttlMs === undefined
       ? profile.sessionIdleTimeoutMs
       : boundedTtl(opts.ttlMs, opts.type, profile);
     const id = randomUUID();
-
-    if (opts.type === 'interactive') {
-      return this.openInteractive(id, opts.name, ttlMs);
+    const now = new Date();
+    const generation = this.generation;
+    // Reserve synchronously, before awaiting the channel. A second caller
+    // must not dispatch the same named command or bypass the profile limit.
+    this.retained.delete(opts.name);
+    this.pending.set(opts.name, {
+      id, name: opts.name, profile: profile.name, type: opts.type, status: 'starting',
+      ...(opts.type === 'background' ? { jobState: 'starting', exitCode: null } : {}),
+      createdAt: now, lastActivity: now, ttlMs,
+    });
+    try {
+      return opts.type === 'interactive'
+        ? await this.openInteractive(id, opts.name, ttlMs, generation)
+        : await this.openBackground(id, opts.name, opts.command!, ttlMs, generation);
+    } catch (error) {
+      if (opts.type === 'background' && !execMayRetry(error)) {
+        const info = this.pending.get(opts.name);
+        if (info?.id === id) this.retainReceipt({
+          ...info, status: 'disconnected', jobState: 'unknown', exitCode: null, terminalAt: new Date(),
+        });
+        throw new Error('Background job "' + opts.name + '" (id=' + id + ') outcome unknown; inspect remote state before retrying. ' +
+          (error instanceof Error ? error.message : String(error)));
+      }
+      throw error;
+    } finally {
+      if (this.pending.get(opts.name)?.id === id) this.pending.delete(opts.name);
     }
-    if (!opts.command) throw new Error('Background sessions require a command');
-    return this.openBackground(id, opts.name, opts.command, ttlMs);
   }
 
   /**
@@ -72,13 +155,16 @@ export class SessionManager {
     this.sessions.set(name, session);
     this.deps.onChannelOpened();
 
-    stream.on('close', () => {
+    stream.once('close', () => {
       this.deps.onChannelClosed();
-      if (this.sessions.get(name) === session) this.sessions.delete(name);
+      if (this.sessions.get(name) === session) {
+        this.sessions.delete(name);
+        if (session instanceof BackgroundSession) this.retain(session);
+      }
     });
   }
 
-  private async openInteractive(id: string, name: string, ttlMs: number): Promise<Session> {
+  private async openInteractive(id: string, name: string, ttlMs: number, generation: number): Promise<Session> {
     let stream: ClientChannel;
     try {
       stream = await openWithRetry(() => this.deps.openShell());
@@ -87,12 +173,17 @@ export class SessionManager {
     }
 
     const session = new InteractiveSession(id, name, this.deps.profile().name, stream, ttlMs);
+    if (generation !== this.generation) {
+      await session.close().catch(() => {});
+      throw new Error('Session startup superseded by connection shutdown');
+    }
     this.register(name, session, stream);
     try {
       await this.primeShell(stream, session);
+      if (generation !== this.generation) throw new Error('Session startup superseded by connection shutdown');
     } catch (err) {
       await session.close().catch(() => { /* channel already going away */ });
-      this.sessions.delete(name);
+      if (this.sessions.get(name) === session) this.sessions.delete(name);
       throw err;
     }
     return session;
@@ -156,15 +247,47 @@ export class SessionManager {
     });
   }
 
-  private async openBackground(id: string, name: string, command: string, ttlMs: number): Promise<Session> {
-    let stream: ClientChannel;
-    try {
-      stream = await openWithRetry(() => this.deps.openExec(command));
-    } catch (err) {
-      throw new Error(`Failed to open background session: ${err instanceof Error ? err.message : String(err)}`);
+  private async openBackground(id: string, name: string, command: string, ttlMs: number, generation: number): Promise<Session> {
+    const profile = this.deps.profile();
+    const stream = await new Promise<ClientChannel>((resolve, reject) => {
+      let settled = false;
+      const canDispatch = () => !settled && generation === this.generation;
+      const timer = setTimeout(() => {
+        settled = true;
+        reject(new ExecDispatchError('Timed out waiting for background exec acknowledgement', true));
+      }, profile.timeout);
+      const open = () => {
+        if (!canDispatch()) return Promise.reject(new ExecDispatchError('Background startup superseded', false));
+        return this.deps.openExec(command, canDispatch);
+      };
+      openWithRetry(open, { shouldRetry: error => canDispatch() && execMayRetry(error) }).then(channel => {
+        if (!canDispatch()) {
+          // An acknowledgement may arrive after the caller got an unknown receipt.
+          // Ask the host to stop; do not register a new session or claim success.
+          terminateChannel(channel);
+          try { channel.end(); } catch { /* disconnected */ }
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            reject(new ExecDispatchError('Background acknowledgement arrived after connection shutdown', true));
+          }
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        resolve(channel);
+      }, error => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      });
+    });
+    if (generation !== this.generation) {
+      terminateChannel(stream);
+      throw new ExecDispatchError('Background startup superseded after dispatch', true);
     }
 
-    const profile = this.deps.profile();
     const session = new BackgroundSession(
       id, name, profile.name, stream, ttlMs, profile.sessionBackgroundMaxMs,
     );
@@ -180,11 +303,45 @@ export class SessionManager {
     return Array.from(this.sessions.values());
   }
 
-  async close(name: string): Promise<CloseOutcome> {
+  getJob(name: string, expectedId?: string): JobLookup | undefined {
+    this.pruneRetained();
+    const session = this.sessions.get(name) ?? this.retained.get(name)?.session;
+    const info = session?.toInfo() ?? this.retained.get(name)?.info ?? this.pending.get(name);
+    if (!info) return undefined;
+    if (expectedId !== undefined && info.id !== expectedId) {
+      throw new Error(`Session identity mismatch for "${name}"; inspect the current ID before acting.`);
+    }
+    return { info, session };
+  }
+
+  listInfo(includeCompleted = false): SessionInfo[] {
+    this.pruneRetained();
+    const active = this.list().map(session => session.toInfo());
+    const pending = [...this.pending.values()].filter(info => !this.sessions.has(info.name) && !this.retained.has(info.name));
+    const completed = includeCompleted ? [...this.retained.values()].map(job => job.session?.toInfo() ?? job.info) : [];
+    return [...active, ...pending, ...completed];
+  }
+
+  async close(name: string, expectedId?: string): Promise<CloseOutcome> {
+    const job = this.getJob(name, expectedId);
+    if (!job) throw new Error(`Session "${name}" not found on ${this.deps.profile().name}`);
+    if (job.info.status === 'starting') throw new Error(`Session "${name}" is still starting; inspect its ID and do not repeat the command.`);
     const session = this.sessions.get(name);
-    if (!session) throw new Error(`Session "${name}" not found on ${this.deps.profile().name}`);
+    if (!session) {
+      // This acknowledges a receipt, not an assertion that a remote process
+      // stopped. Unknown jobs must be reconciled by the operator before reuse.
+      if (job.info.jobState === 'unknown' && expectedId === undefined) {
+        throw new Error('Job outcome unknown. Reconcile the remote process, then acknowledge the exact sessionId to release its name.');
+      }
+      this.retained.get(name)!.released = true;
+      return 'acknowledged';
+    }
     try {
-      return await session.close();
+      const outcome = await session.close();
+      if (session instanceof BackgroundSession) {
+        this.retain(session, outcome === 'closed' && session.toInfo().jobState !== 'unknown');
+      }
+      return outcome;
     } finally {
       // Guarded and in a `finally`, both because closing now awaits a kill ladder rather
       // than returning on the next microtask. Unguarded, a reaper closing this session
@@ -197,6 +354,7 @@ export class SessionManager {
   }
 
   async closeAll(): Promise<void> {
+    this.generation++;
     // Concurrently. The ladders are independent timers on independent channels, and
     // sequentially this was measured at 10.0s for five commands that ignore INT and TERM —
     // past Docker's 10s default stop grace, so the container was SIGKILLed mid-teardown and
@@ -217,6 +375,7 @@ export class SessionManager {
    * so a background command that ignores INT survived its own reaping.
    */
   async reapExpired(): Promise<void> {
+    this.pruneRetained();
     const expired = [...this.sessions.entries()].filter(([, s]) => s.isExpired());
     await Promise.all(expired.map(([name]) => this.close(name).catch(() => {})));
   }

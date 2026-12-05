@@ -9,6 +9,11 @@
       "profile": {
         "description": "Profile name",
         "type": "string"
+      },
+      "sessionId": {
+        "description": "Expected session ID; refuses a name reused by a different job",
+        "maxLength": 64,
+        "type": "string"
       }
     },
     "required": [
@@ -49,6 +54,11 @@
       "profile": {
         "description": "Profile name (uses default if omitted)",
         "type": "string"
+      },
+      "includeCompleted": {
+        "default": false,
+        "description": "Include bounded retained background job receipts",
+        "type": "boolean"
       }
     }
   },
@@ -155,6 +165,11 @@
       "cursor": {
         "description": "nextCursor from the previous page; omit to start a new snapshot",
         "maxLength": 128,
+        "type": "string"
+      },
+      "sessionId": {
+        "description": "Expected session ID; refuses a name reused by a different job",
+        "maxLength": 64,
         "type": "string"
       }
     },

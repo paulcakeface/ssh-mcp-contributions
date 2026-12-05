@@ -143,6 +143,7 @@ export interface ConnectionInfo {
   user: string;
   status: ConnectionStatus;
   sessionCount: number;
+  retainedJobCount?: number;
   activeChannels: number;
   connectedAt?: Date;
   lastActivity?: Date;
@@ -151,7 +152,8 @@ export interface ConnectionInfo {
 // ─── Session Types ──────────────────────────────────────────────────────────
 
 export type SessionType = 'interactive' | 'background';
-export type SessionStatus = 'active' | 'disconnected' | 'expired' | 'closed';
+export type SessionStatus = 'starting' | 'active' | 'disconnected' | 'expired' | 'closed';
+export type JobState = 'starting' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'unknown';
 
 export interface SessionOpts {
   name: string;
@@ -168,6 +170,11 @@ export interface SessionInfo {
   type: SessionType;
   status: SessionStatus;
   cwd?: string;
+  jobState?: JobState;
+  exitCode?: number | null;
+  signal?: string;
+  stopOutcome?: string;
+  terminalAt?: Date;
   createdAt: Date;
   lastActivity: Date;
   ttlMs: number;
