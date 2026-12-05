@@ -73,3 +73,30 @@ describe('interactive completion framing', () => {
     channel.emit('close');
   });
 });
+
+describe('bounded interactive output and active-command lifetime', () => {
+  it('discloses overflow rather than returning a suffix as complete output', async () => {
+    const { session, emit, markers } = fixture();
+    const run = session.run('echo large', 2000);
+    const { begin, end } = markers();
+    emit(begin + '\n');
+    emit('x'.repeat(2 * 1_048_576 + 100));
+    emit('\n' + end + '__0__/tmp\n');
+    const result = await run;
+    expect(result).toMatchObject({ exitCode: 0, stdout: '', outputIncomplete: true });
+    const { commandOutput } = await import('../../../src/tools/results.js');
+    expect(commandOutput(result).content[0].text).toContain('interactive output exceeded');
+  });
+  it('does not reap an interactive shell while a bounded command is in flight', async () => {
+    const { session, emit, markers } = fixture();
+    session.ttlMs = 1;
+    const run = session.run('sleep 1', 2000);
+    const { begin, end } = markers();
+    session.lastActivity = new Date(Date.now() - 1000);
+    expect(session.isExpired()).toBe(false);
+    emit(begin + '\nfinished\n' + end + '__0__/tmp\n');
+    expect(await run).toMatchObject({ stdout: 'finished', exitCode: 0 });
+    session.lastActivity = new Date(Date.now() - 1000);
+    expect(session.isExpired()).toBe(true);
+  });
+});

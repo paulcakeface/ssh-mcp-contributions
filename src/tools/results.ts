@@ -33,6 +33,10 @@ export function commandOutput(result: CommandResult, opts: { literalSecrets?: st
     parts.push(result.signal ? `[killed by SIG${result.signal}]` : `[exit ${result.exitCode}]`);
   }
 
+  if (result.outputIncomplete) {
+    parts.push('[output incomplete: interactive output exceeded its retention window and was withheld; use a background session or a remote log file for complete output]');
+  }
+
   // Append the notice so a client retaining the tail still sees it. Counts
   // describe the exec buffer, not the later redaction or client-side limits.
   if (result.truncation) {

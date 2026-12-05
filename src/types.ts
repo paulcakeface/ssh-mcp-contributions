@@ -199,6 +199,8 @@ export interface ExecOpts {
 }
 
 export interface CommandResult {
+  /** Interactive wire framing exceeded retention; output was withheld. */
+  outputIncomplete?: boolean;
   stdout: string;
   stderr: string;
   /** Output discarded by the exec buffer, counted in UTF-16 code units before redaction. */

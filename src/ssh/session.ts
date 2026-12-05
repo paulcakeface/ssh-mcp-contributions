@@ -157,6 +157,12 @@ export class InteractiveSession extends Session {
     });
   }
 
+  override isExpired(): boolean {
+    // A running command is already bounded by its command timeout. The idle
+    // reaper must not close its shell merely because it has no output yet.
+    return !this.running && super.isExpired();
+  }
+
   async run(command: string, timeoutMs = 60_000, abortSignal?: AbortSignal): Promise<CommandResult> {
     if (this._status !== 'active') {
       throw new Error(`Session ${this.name} is not active (status: ${this._status})`);
@@ -187,6 +193,7 @@ export class InteractiveSession extends Session {
       // A command response may split any UTF-8 character across SSH packets.
       const decoder = new StringDecoder('utf8');
       let trailerIndex = -1;
+      let overflow = false;
       let resolved = false;
       // Assigned below; declared here so every settle path can detach it.
       let detachAbort = () => { /* no abort signal */ };
@@ -239,6 +246,7 @@ export class InteractiveSession extends Session {
         buffer += decoder.write(data);
         const dropped = Math.max(0, buffer.length - InteractiveSession.MAX_OUTPUT * 2);
         if (dropped) {
+          overflow = true;
           buffer = buffer.slice(dropped);
           trailerIndex = trailerIndex >= dropped ? trailerIndex - dropped : -1;
         }
@@ -274,7 +282,9 @@ export class InteractiveSession extends Session {
           const endIdx = afterBegin.indexOf(endMarker);
           const between = endIdx >= 0 ? afterBegin.slice(0, endIdx) : afterBegin;
 
-          const output = trimNewlines(between);
+          // A trimmed wire buffer may start inside a secret assignment or a
+          // multi-line record. Do not present an untrustworthy suffix as output.
+          const output = overflow ? '' : trimNewlines(between);
 
           if (reportedCwd) this.cwd = reportedCwd;
 
@@ -283,6 +293,7 @@ export class InteractiveSession extends Session {
           resolve({
             stdout: output,
             stderr: '',
+            ...(overflow ? { outputIncomplete: true } : {}),
             exitCode,
             durationMs: Date.now() - startTime,
             cwd: this.cwd,
